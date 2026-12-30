@@ -1,7 +1,8 @@
 package cu.picta.adminstudio.core.network
 
 object PictaConfig {
-    const val BASE_HOST = "https://api.picta.cu"
+    const val API_HOST = "api.picta.cu"
+    const val BASE_HOST = "https://$API_HOST"
     const val BASE_V1 = "$BASE_HOST/v1"
     const val BASE_V2 = "$BASE_HOST/v2"
     const val BASE_V3 = "$BASE_HOST/v3"
@@ -17,7 +18,11 @@ object PictaConfig {
     const val S3_IMAGE_URL = "https://s3.picta.cu/imagen/"
     const val PUBLIC_WEB_MEDIA_URL = "https://www.picta.cu/medias/"
 
-    // Public client-side payload decoding key from admin.picta.cu for /v2/usuario/me2/
+    val ALLOWED_STORAGE_HOSTS = setOf("s3.picta.cu")
+
+    // Legacy server-compatibility decoding key shipped in the public admin.picta.cu frontend bundle
+    // for decoding /v2/usuario/me2/ (AES-128-ECB/PKCS5Padding). This is NOT a secret; transport
+    // confidentiality relies on HTTPS (TLS). Do not change without matching server protocol changes.
     const val USER_PAYLOAD_KEY = "8A@bIUzA9Yukz!0G"
 
     val SKIP_AUTH_PREFIXES = listOf(

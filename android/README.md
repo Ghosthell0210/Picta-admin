@@ -12,5 +12,5 @@ Aplicación Android nativa (`minSdk 26` / Android 8.0+) conectada directamente a
 Si deseas firmar el APK `release` desde GitHub Actions, configura estos Secrets en **Settings → Secrets and variables → Actions**:
 - `ANDROID_KEYSTORE_BASE64`
 - `ANDROID_KEYSTORE_PASSWORD`
-- `KEY_ALIAS`
-- `KEY_PASSWORD`
+- `ANDROID_KEY_ALIAS`
+- `ANDROID_KEY_PASSWORD`

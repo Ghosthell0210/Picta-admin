@@ -1,4 +1,4 @@
-package cu.picta.adminstudio.core.network
+package cu.picta.adminstudio.upload
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,17 +8,22 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ForegroundInfo
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import cu.picta.adminstudio.PictaStudioApp
 import cu.picta.adminstudio.R
 import cu.picta.adminstudio.core.model.PublicationUploadRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
+import java.util.UUID
 
 class VideoUploadWorker(
     appContext: Context,
@@ -59,12 +64,17 @@ class VideoUploadWorker(
         val resolver = applicationContext.contentResolver
         val notifId = id.hashCode()
 
-        setForeground(createForegroundInfo(notifId, title, "Solicitando credenciales S3...", 0))
+        runCatching {
+            setForeground(createForegroundInfo(notifId, title, "Solicitando credenciales S3...", 0))
+        }.onFailure { ex ->
+            Log.w(TAG, "setForeground warning: ${ex.javaClass.simpleName}")
+        }
 
         return try {
             // 1. Fetch MinIO presigned policy
             val minioCreds = api.getMinioUploadCredentials()
-            setProgressAsync(workDataOfProgress("uploading", 2, "Subiendo video a MinIO..."))
+            setProgressAsync(workDataOfProgress(title, "uploading", 2, "Subiendo video a MinIO..."))
+            notificationManager.notify(notifId, buildNotification(title, "Subiendo video a MinIO...", 2))
 
             // 2. Stream video directly to s3.picta.cu
             val videoKey = api.uploadFileToMinio(
@@ -75,7 +85,7 @@ class VideoUploadWorker(
                 mimeType = request.videoMimeType,
                 onProgress = { pct ->
                     val scaled = 2 + (pct * 78 / 100)
-                    setProgressAsync(workDataOfProgress("uploading", scaled, "Subiendo video: $pct%"))
+                    setProgressAsync(workDataOfProgress(title, "uploading", scaled, "Subiendo video: $pct%"))
                     notificationManager.notify(
                         notifId,
                         buildNotification(title, "Subiendo video: $pct%", scaled)
@@ -86,7 +96,8 @@ class VideoUploadWorker(
             // 3. Optional subtitle upload
             var subtitleKey: String? = null
             if (!request.subtitleUriString.isNullOrBlank()) {
-                setForeground(createForegroundInfo(notifId, title, "Subiendo subtítulo...", 82))
+                setProgressAsync(workDataOfProgress(title, "uploading_sub", 82, "Subiendo subtítulo..."))
+                notificationManager.notify(notifId, buildNotification(title, "Subiendo subtítulo...", 82))
                 val subCreds = api.getMinioUploadCredentials(subtitleForVideoKey = videoKey)
                 subtitleKey = api.uploadFileToMinio(
                     presigned = subCreds,
@@ -99,68 +110,178 @@ class VideoUploadWorker(
             }
 
             // 4. Validate metadata with /v1/publicacion/validar_campos/
-            setForeground(createForegroundInfo(notifId, title, "Validando publicación...", 86))
-            setProgressAsync(workDataOfProgress("validating", 86, "Validando campos en API..."))
+            setProgressAsync(workDataOfProgress(title, "validating", 86, "Validando campos en API..."))
+            notificationManager.notify(notifId, buildNotification(title, "Validando publicación...", 86))
             api.validatePublicationFields(request, videoKey, subtitleKey)
 
-            // 5. Create publication with 500-retry resilience
-            setForeground(createForegroundInfo(notifId, title, "Registrando publicación...", 92))
+            // 5. Create publication with reconciliation + retry resilience
+            setProgressAsync(workDataOfProgress(title, "creating", 92, "Registrando publicación..."))
+            notificationManager.notify(notifId, buildNotification(title, "Registrando publicación...", 92))
             val created = api.createPublication(
                 req = request,
                 manifestKey = videoKey,
                 subtitleKey = subtitleKey,
                 contentResolver = resolver,
                 onRetry = { attempt ->
-                    setProgressAsync(workDataOfProgress("creating", 92, "Reintentando registro ($attempt/4)..."))
+                    setProgressAsync(workDataOfProgress(title, "creating", 92, "Verificando / reintentando ($attempt/4)..."))
                 }
             )
 
             // 6. Optional playlist attachment
+            var playlistError: String? = null
             request.playlistId?.let { plId ->
-                runCatching { api.attachPublicationToPlaylist(created.id, plId) }
-                    .onFailure { ex -> Log.w(TAG, "Playlist attach failed: ${ex.message}") }
+                try {
+                    api.attachPublicationToPlaylist(created.id, plId)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (ex: Exception) {
+                    Log.w(TAG, "Playlist attach failed: ${ex.message}")
+                    playlistError = ex.message ?: "Error al asignar lista"
+                }
             }
 
-            // 7. Trigger Nomad video conversion
+            // 7. Required Nomad video conversion trigger
             val minioId = created.minioId.ifBlank {
                 videoKey.trimEnd('/').split('/').filter { it.isNotBlank() }.let { parts ->
                     if (parts.size >= 2) parts[parts.size - 2] else parts.firstOrNull().orEmpty()
                 }
             }
+            var conversionError: String? = null
             if (minioId.isNotBlank()) {
-                setForeground(createForegroundInfo(notifId, title, "Iniciando conversión...", 97))
-                runCatching { api.proxyNomadAction("convert", minioId, request.descargable) }
-                    .onFailure { ex -> Log.w(TAG, "Nomad convert trigger failed: ${ex.message}") }
+                setProgressAsync(workDataOfProgress(title, "converting", 97, "Iniciando conversión Nomad..."))
+                notificationManager.notify(notifId, buildNotification(title, "Iniciando conversión...", 97))
+                try {
+                    api.proxyNomadAction("convert", minioId, request.descargable)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (ex: Exception) {
+                    Log.w(TAG, "Nomad convert trigger failed: ${ex.message}")
+                    conversionError = ex.message ?: "Error de conversión Nomad"
+                }
             }
 
+            when (
+                val decision = UploadOutcomePolicy.evaluatePostUploadStages(
+                    publicationId = created.id,
+                    playlistRequested = request.playlistId != null,
+                    playlistError = playlistError,
+                    minioId = minioId,
+                    conversionError = conversionError
+                )
+            ) {
+                is UploadCompletionDecision.FullSuccess -> {
+                    notificationManager.notify(
+                        notifId + 1,
+                        NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+                            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                            .setContentTitle("Publicado: $title")
+                            .setContentText(decision.message)
+                            .setAutoCancel(true)
+                            .build()
+                    )
+                    Result.success(
+                        Data.Builder()
+                            .putString(KEY_NOMBRE, title)
+                            .putInt(KEY_OUT_PUB_ID, created.id)
+                            .putString(KEY_OUT_PUB_JSON, Json.encodeToString(created))
+                            .build()
+                    )
+                }
+                is UploadCompletionDecision.PartialWarning -> {
+                    notificationManager.notify(
+                        notifId + 1,
+                        NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+                            .setSmallIcon(android.R.drawable.stat_sys_warning)
+                            .setContentTitle("Subido con advertencia: $title")
+                            .setContentText(decision.warningMessage)
+                            .setAutoCancel(true)
+                            .build()
+                    )
+                    Result.success(
+                        Data.Builder()
+                            .putString(KEY_NOMBRE, title)
+                            .putInt(KEY_OUT_PUB_ID, created.id)
+                            .putString(KEY_OUT_PUB_JSON, Json.encodeToString(created))
+                            .putString(KEY_OUT_WARNING, decision.warningMessage)
+                            .build()
+                    )
+                }
+                is UploadCompletionDecision.StageFailure -> {
+                    notificationManager.notify(
+                        notifId + 1,
+                        NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+                            .setSmallIcon(android.R.drawable.stat_notify_error)
+                            .setContentTitle("Atención en subida: $title")
+                            .setContentText(decision.errorMessage)
+                            .setAutoCancel(true)
+                            .build()
+                    )
+                    Result.failure(
+                        Data.Builder()
+                            .putString(KEY_NOMBRE, title)
+                            .putInt(KEY_OUT_PUB_ID, created.id)
+                            .putString(KEY_OUT_ERROR, decision.errorMessage)
+                            .build()
+                    )
+                }
+            }
+        } catch (c: CancellationException) {
+            Log.w(TAG, "Upload worker cancelled by user/system.")
+            notificationManager.cancel(notifId)
+            throw c
+        } catch (ex: Exception) {
+            Log.w(TAG, "Upload worker failed: ${ex.message}")
             notificationManager.notify(
                 notifId + 1,
                 NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                    .setContentTitle("Publicado: $title")
-                    .setContentText("Video subido y enviado a conversión correctamente.")
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle("Error al subir: $title")
+                    .setContentText(ex.message ?: "Error al subir el video.")
                     .setAutoCancel(true)
                     .build()
             )
-
-            Result.success(
-                Data.Builder()
-                    .putInt(KEY_OUT_PUB_ID, created.id)
-                    .putString(KEY_OUT_PUB_JSON, Json.encodeToString(created))
-                    .build()
-            )
-        } catch (ex: Exception) {
-            Log.w(TAG, "Upload worker failed: ${ex.message}")
             Result.failure(
                 Data.Builder()
+                    .putString(KEY_NOMBRE, title)
                     .putString(KEY_OUT_ERROR, ex.message ?: "Error al subir el video.")
                     .build()
+            )
+        } finally {
+            cleanupStagedFiles(
+                listOfNotNull(
+                    request.videoUriString,
+                    request.posterUriString,
+                    request.subtitleUriString
+                )
             )
         }
     }
 
-    private fun workDataOfProgress(stage: String, percent: Int, message: String): Data {
+    private fun cleanupStagedFiles(uriStrings: List<String>) {
+        val stagedDir = File(applicationContext.filesDir, STAGED_UPLOADS_DIR)
+        uriStrings.forEach { raw ->
+            try {
+                val parsed = Uri.parse(raw)
+                if (parsed.scheme == "file" && !parsed.path.isNullOrBlank()) {
+                    val file = File(parsed.path!!)
+                    if (file.parentFile?.canonicalPath == stagedDir.canonicalPath && file.exists()) {
+                        file.delete()
+                    }
+                }
+            } catch (ex: Exception) {
+                Log.w(TAG, "Failed cleaning staged upload file: ${ex.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun workDataOfProgress(
+        title: String,
+        stage: String,
+        percent: Int,
+        message: String
+    ): Data {
         return Data.Builder()
+            .putString(KEY_NOMBRE, title)
             .putString(KEY_PROGRESS_STAGE, stage)
             .putInt(KEY_PROGRESS_PCT, percent)
             .putString(KEY_PROGRESS_MSG, message)
@@ -200,6 +321,7 @@ class VideoUploadWorker(
     companion object {
         private const val TAG = "VideoUploadWorker"
         private const val CHANNEL_ID = "picta_video_uploads"
+        private const val STAGED_UPLOADS_DIR = "pending_uploads"
 
         const val KEY_NOMBRE = "nombre"
         const val KEY_DESCRIPCION = "descripcion"
@@ -227,39 +349,90 @@ class VideoUploadWorker(
         const val KEY_PROGRESS_MSG = "msg"
         const val KEY_OUT_PUB_ID = "pub_id"
         const val KEY_OUT_PUB_JSON = "pub_json"
+        const val KEY_OUT_WARNING = "warning"
         const val KEY_OUT_ERROR = "error"
 
-        fun enqueue(context: Context, req: PublicationUploadRequest): java.util.UUID {
+        fun enqueue(context: Context, req: PublicationUploadRequest): UUID {
+            val durableReq = ensureDurableUris(context, req)
             val data = Data.Builder()
-                .putString(KEY_NOMBRE, req.nombre)
-                .putString(KEY_DESCRIPCION, req.descripcion)
-                .putInt(KEY_CANAL_ID, req.canalId)
-                .putInt(KEY_TIPOLOGIA_ID, req.tipologiaId)
-                .putString(KEY_MODELO, req.modelo)
-                .putString(KEY_TIPO, req.tipo)
-                .putBoolean(KEY_PUBLICADO, req.publicado)
-                .putBoolean(KEY_DESCARGABLE, req.descargable)
-                .putBoolean(KEY_COMENTARIOS, req.mostrarComentarios)
-                .putBoolean(KEY_INTERNACIONAL, req.internacional)
-                .putString(KEY_CLASIFICACION, req.clasificacion)
-                .putIntArray(KEY_KEYWORDS, req.keywordIds.toIntArray())
-                .putInt(KEY_PLAYLIST_ID, req.playlistId ?: -1)
-                .putString(KEY_VIDEO_URI, req.videoUriString)
-                .putString(KEY_VIDEO_NAME, req.videoFileName)
-                .putString(KEY_VIDEO_MIME, req.videoMimeType)
-                .putString(KEY_POSTER_URI, req.posterUriString)
-                .putString(KEY_POSTER_NAME, req.posterFileName)
-                .putString(KEY_SUB_URI, req.subtitleUriString)
-                .putString(KEY_SUB_NAME, req.subtitleFileName)
+                .putString(KEY_NOMBRE, durableReq.nombre)
+                .putString(KEY_DESCRIPCION, durableReq.descripcion)
+                .putInt(KEY_CANAL_ID, durableReq.canalId)
+                .putInt(KEY_TIPOLOGIA_ID, durableReq.tipologiaId)
+                .putString(KEY_MODELO, durableReq.modelo)
+                .putString(KEY_TIPO, durableReq.tipo)
+                .putBoolean(KEY_PUBLICADO, durableReq.publicado)
+                .putBoolean(KEY_DESCARGABLE, durableReq.descargable)
+                .putBoolean(KEY_COMENTARIOS, durableReq.mostrarComentarios)
+                .putBoolean(KEY_INTERNACIONAL, durableReq.internacional)
+                .putString(KEY_CLASIFICACION, durableReq.clasificacion)
+                .putIntArray(KEY_KEYWORDS, durableReq.keywordIds.toIntArray())
+                .putInt(KEY_PLAYLIST_ID, durableReq.playlistId ?: -1)
+                .putString(KEY_VIDEO_URI, durableReq.videoUriString)
+                .putString(KEY_VIDEO_NAME, durableReq.videoFileName)
+                .putString(KEY_VIDEO_MIME, durableReq.videoMimeType)
+                .putString(KEY_POSTER_URI, durableReq.posterUriString)
+                .putString(KEY_POSTER_NAME, durableReq.posterFileName)
+                .putString(KEY_SUB_URI, durableReq.subtitleUriString)
+                .putString(KEY_SUB_NAME, durableReq.subtitleFileName)
+                .build()
+
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
 
             val workRequest = OneTimeWorkRequestBuilder<VideoUploadWorker>()
                 .setInputData(data)
+                .setConstraints(constraints)
                 .addTag("picta_upload")
                 .build()
 
             WorkManager.getInstance(context).enqueue(workRequest)
             return workRequest.id
         }
+
+        private fun ensureDurableUris(
+            context: Context,
+            req: PublicationUploadRequest
+        ): PublicationUploadRequest {
+            val persisted = try {
+                context.contentResolver.persistedUriPermissions
+                    .filter { it.isReadPermission }
+                    .map { it.uri }
+                    .toSet()
+            } catch (ex: Exception) {
+                Log.w(TAG, "Unable to query persistedUriPermissions: ${ex.javaClass.simpleName}")
+                emptySet()
+            }
+
+            fun resolveOrStage(uriString: String?, fallbackName: String): String? {
+                if (uriString.isNullOrBlank()) return null
+                val parsed = Uri.parse(uriString)
+                if (parsed.scheme == "file" || parsed in persisted) {
+                    return uriString
+                }
+                val stagedDir = File(context.filesDir, STAGED_UPLOADS_DIR).apply { mkdirs() }
+                val safeName = fallbackName.replace("[^A-Za-z0-9._-]".toRegex(), "_")
+                val destFile = File(stagedDir, "${UUID.randomUUID()}_$safeName")
+                return try {
+                    context.contentResolver.openInputStream(parsed)?.use { input ->
+                        destFile.outputStream().use { output ->
+                            input.copyTo(output, bufferSize = 64 * 1024)
+                        }
+                    } ?: return uriString
+                    Uri.fromFile(destFile).toString()
+                } catch (ex: Exception) {
+                    Log.w(TAG, "Unable to stage non-persistable URI: ${ex.javaClass.simpleName}")
+                    uriString
+                }
+            }
+
+            return req.copy(
+                videoUriString = resolveOrStage(req.videoUriString, req.videoFileName) ?: req.videoUriString,
+                posterUriString = resolveOrStage(req.posterUriString, req.posterFileName ?: "poster.jpg"),
+                subtitleUriString = resolveOrStage(req.subtitleUriString, req.subtitleFileName ?: "subtitulo.vtt")
+            )
+        }
     }
 }
+

@@ -58,6 +58,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun LoginScreen(
     apiClient: PictaApiClient,
+    storageNotice: String? = null,
     onLoginSuccess: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -132,6 +133,21 @@ fun LoginScreen(
                             text = "Conexión directa a api.picta.cu",
                             style = MaterialTheme.typography.bodySmall,
                             color = PictaTextMuted
+                        )
+                    }
+                }
+
+                if (!storageNotice.isNullOrBlank()) {
+                    Surface(
+                        color = PictaOrange.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = storageNotice,
+                            color = PictaOrange,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(12.dp)
                         )
                     }
                 }

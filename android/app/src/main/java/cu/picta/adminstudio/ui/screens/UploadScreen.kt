@@ -1,8 +1,10 @@
 package cu.picta.adminstudio.ui.screens
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +60,7 @@ import cu.picta.adminstudio.core.model.PlaylistCanalDto
 import cu.picta.adminstudio.core.model.PublicationUploadRequest
 import cu.picta.adminstudio.core.model.TipologiaRef
 import cu.picta.adminstudio.core.network.PictaApiClient
+import cu.picta.adminstudio.ui.theme.PictaAmber
 import cu.picta.adminstudio.ui.theme.PictaCard
 import cu.picta.adminstudio.ui.theme.PictaCardAlt
 import cu.picta.adminstudio.ui.theme.PictaGreen
@@ -65,7 +68,9 @@ import cu.picta.adminstudio.ui.theme.PictaOrange
 import cu.picta.adminstudio.ui.theme.PictaRed
 import cu.picta.adminstudio.ui.theme.PictaTextMuted
 import cu.picta.adminstudio.upload.VideoUploadWorker
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,9 +112,11 @@ fun UploadScreen(
     var canalExpanded by remember { mutableStateOf(false) }
     var tipoExpanded by remember { mutableStateOf(false) }
     var playlistExpanded by remember { mutableStateOf(false) }
+    var isEnqueueing by remember { mutableStateOf(false) }
 
-    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
+            takePersistableReadPermission(context, uri)
             videoUri = uri
             videoName = queryFileName(context, uri) ?: "video.mp4"
             videoMime = context.contentResolver.getType(uri) ?: "video/mp4"
@@ -119,15 +126,17 @@ fun UploadScreen(
         }
     }
 
-    val posterPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    val posterPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
+            takePersistableReadPermission(context, uri)
             posterUri = uri
             posterName = queryFileName(context, uri) ?: "poster.jpg"
         }
     }
 
-    val subPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    val subPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
+            takePersistableReadPermission(context, uri)
             subUri = uri
             subName = queryFileName(context, uri) ?: "subtitulo.vtt"
         }
@@ -183,9 +192,19 @@ fun UploadScreen(
                     Text("Cola de subidas en segundo plano", fontWeight = FontWeight.Bold)
                     workInfos.take(5).forEach { info ->
                         val pct = info.progress.getInt(VideoUploadWorker.KEY_PROGRESS_PCT, 0)
-                        val msg = info.progress.getString(VideoUploadWorker.KEY_PROGRESS_MSG)
-                            ?: info.outputData.getString(VideoUploadWorker.KEY_OUT_ERROR)
-                            ?: info.state.name
+                        val warning = info.outputData.getString(VideoUploadWorker.KEY_OUT_WARNING)
+                        val error = info.outputData.getString(VideoUploadWorker.KEY_OUT_ERROR)
+                        val titlePrefix = info.progress.getString(VideoUploadWorker.KEY_NOMBRE)
+                            ?: info.outputData.getString(VideoUploadWorker.KEY_NOMBRE)
+                        val rawStatus = info.progress.getString(VideoUploadWorker.KEY_PROGRESS_MSG)
+                            ?: error
+                            ?: warning
+                            ?: when (info.state) {
+                                WorkInfo.State.SUCCEEDED -> "Completado correctamente"
+                                WorkInfo.State.CANCELLED -> "Cancelado"
+                                else -> info.state.name
+                            }
+                        val msg = if (!titlePrefix.isNullOrBlank()) "$titlePrefix — $rawStatus" else rawStatus
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -195,9 +214,10 @@ fun UploadScreen(
                                 Text(
                                     text = msg,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = when (info.state) {
-                                        WorkInfo.State.SUCCEEDED -> PictaGreen
-                                        WorkInfo.State.FAILED -> PictaRed
+                                    color = when {
+                                        info.state == WorkInfo.State.SUCCEEDED && !warning.isNullOrBlank() -> PictaAmber
+                                        info.state == WorkInfo.State.SUCCEEDED -> PictaGreen
+                                        info.state == WorkInfo.State.FAILED -> PictaRed
                                         else -> MaterialTheme.colorScheme.onSurface
                                     },
                                     modifier = Modifier.weight(1f)
@@ -230,7 +250,7 @@ fun UploadScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 OutlinedButton(
-                    onClick = { videoPicker.launch("video/*") },
+                    onClick = { videoPicker.launch(arrayOf("video/*")) },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Default.VideoFile, contentDescription = null)
@@ -245,14 +265,14 @@ fun UploadScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { posterPicker.launch("image/*") },
+                        onClick = { posterPicker.launch(arrayOf("image/*")) },
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.Image, contentDescription = null)
                         Text(if (posterName.isBlank()) " Póster" else " $posterName", maxLines = 1)
                     }
                     OutlinedButton(
-                        onClick = { subPicker.launch("*/*") },
+                        onClick = { subPicker.launch(arrayOf("text/vtt", "application/x-subrip", "text/plain", "*/*")) },
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.Subtitles, contentDescription = null)
@@ -411,11 +431,23 @@ fun UploadScreen(
                             subtitleUriString = subUri?.toString(),
                             subtitleFileName = subName.takeIf { it.isNotBlank() }
                         )
-                        VideoUploadWorker.enqueue(context, req)
+                        isEnqueueing = true
                         scope.launch {
-                            snackbarHostState.showSnackbar("Subida encolada en segundo plano")
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    VideoUploadWorker.enqueue(context, req)
+                                }
+                                snackbarHostState.showSnackbar("Subida encolada en segundo plano")
+                            } catch (ex: Exception) {
+                                snackbarHostState.showSnackbar(
+                                    "No se pudo encolar la subida: ${ex.message ?: ex.javaClass.simpleName}"
+                                )
+                            } finally {
+                                isEnqueueing = false
+                            }
                         }
                     },
+                    enabled = !isEnqueueing,
                     colors = ButtonDefaults.buttonColors(containerColor = PictaOrange),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -423,7 +455,10 @@ fun UploadScreen(
                         .height(52.dp)
                 ) {
                     Icon(Icons.Default.CloudUpload, contentDescription = null)
-                    Text(" Iniciar subida directa", fontWeight = FontWeight.Bold)
+                    Text(
+                        if (isEnqueueing) " Preparando archivo..." else " Iniciar subida directa",
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
@@ -439,6 +474,17 @@ private fun SwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium)
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private fun takePersistableReadPermission(context: Context, uri: Uri) {
+    try {
+        context.contentResolver.takePersistableUriPermission(
+            uri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+        )
+    } catch (ex: Exception) {
+        Log.w("UploadScreen", "Persistable URI permission unavailable (${ex.javaClass.simpleName}); worker will stage locally if needed.")
     }
 }
 

@@ -79,6 +79,51 @@ Gemini: respond below using the format:
 
 Do not delete earlier messages. Append a dated response for each phase/update.
 
+### 2026-12-30 — CHATGPT-001 implementation and container verification
+
+- **Pre-edit document SHA recorded:** Git blob SHA-1 `366af41e381d1e20f280d296bffa3a839be134dc` / SHA-256 `08935cc09e41cc39b69e456137d1a1d3a5abc7ebaaa8dbed679833e91e3f1f35`.
+- **ID:** CHATGPT-001
+- **Status:** In progress (code fixes and unit tests implemented; **blocked** on local `gradle`/JDK/Android SDK execution because those tools are not installed in this container — requires GitHub Actions CI run).
+- **Changes:**
+  1. **Signing alignment (`/.github/workflows/build-apk.yml`, `/android/app/build.gradle.kts`, `/android/README.md`):**
+     - Aligned GitHub Actions release env vars from `KEY_ALIAS` / `KEY_PASSWORD` to `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` matching `android/app/build.gradle.kts`.
+     - Added keystore file-existence guard in `build.gradle.kts` (`signingConfigs` / `release`) so unsigned `assembleRelease` works cleanly when no signing secrets are set, and added an `if: always()` CI step to delete temporary `app/release-keystore.jks`.
+  2. **Fail-closed session storage (`/android/app/src/main/java/cu/picta/adminstudio/core/network/SessionStore.kt`, `LoginScreen.kt`, `DashboardScreen.kt`, `MainActivity.kt`):**
+     - Removed `PREFS_NAME_FALLBACK` (`MODE_PRIVATE` plaintext `SharedPreferences`) and added startup deletion of any legacy `picta_session_fallback` file.
+     - Added `SessionStore.initializeWithRecovery(...)` using `SessionKeyValueStore`: wipes corrupted encrypted prefs + keystore alias and retries once (`RECOVERED_ENCRYPTED`); if still unavailable, fails closed to volatile `InMemorySessionKeyValueStore` (`MEMORY_ONLY_NO_PERSISTENCE`) without writing tokens to disk, and surfaces `storageNotice` visibly in `LoginScreen` and `DashboardScreen`.
+  3. **401 vs 403 & Bearer token host isolation (`/android/app/src/main/java/cu/picta/adminstudio/core/network/NetworkPolicies.kt`, `PictaApiClient.kt`):**
+     - Extracted `RequestAuthPolicy.shouldAttachBearerToken(...)`: attaches `Authorization: Bearer ...` only to `https://api.picta.cu/...` (excluding `/o/token/`), never to `s3.picta.cu` or external hosts.
+     - Extracted `AuthFailurePolicy.shouldClearSession(...)`: clears `SessionStore` only on HTTP `401` from authenticated Picta API calls; preserves valid session on HTTP `403` permission errors (while `login()` still rejects `"Usuario común"`-only accounts).
+  4. **Crypto compatibility & validation (`/android/app/src/main/java/cu/picta/adminstudio/core/network/PictaCrypto.kt`, `PictaConfig.kt`):**
+     - Documented `AES/ECB/PKCS5Padding` + `USER_PAYLOAD_KEY` as legacy Picta server wire encoding (`TLS` handles confidentiality).
+     - Switched `android.util.Base64` to `java.util.Base64` (supported since `minSdk = 26` and directly runnable on JVM in `testDebugUnitTest`), added strict Base64/block-length/decryption validation, and ensured raw payloads are never logged.
+  5. **Upload pipeline fixes, package bug & URI persistence (`/android/app/src/main/java/cu/picta/adminstudio/upload/VideoUploadWorker.kt`, `UploadOutcomePolicy.kt`, `UploadScreen.kt`, `PictaApiClient.kt`, `AndroidManifest.xml`, `res/xml/{data_extraction_rules,backup_rules}.xml`):**
+     - Fixed package mismatch bug in `VideoUploadWorker.kt` line 1 (`package cu.picta.adminstudio.core.network` -> `package cu.picta.adminstudio.upload`).
+     - Added `PublicationReconciler.findMatchingPublication(...)` in `PictaApiClient.createPublication()` to check `/v2/publicacion/` by manifest key / `minioId` before retrying `POST /v1/publicacion/` after `500`/`IOException`, preventing duplicate creations.
+     - Made OkHttp calls cancellable via `suspendCancellableCoroutine` (`call.cancel()` on coroutine/worker cancellation) and propagated `CancellationException` properly in `VideoUploadWorker`.
+     - Replaced `GetContent()` with `OpenDocument()` + `takePersistableUriPermission(...)` in `UploadScreen.kt` and added `filesDir/pending_uploads/` fallback staging (with `finally` cleanup) + `NetworkType.CONNECTED` constraints in `VideoUploadWorker.enqueue(...)`.
+     - Added `UploadOutcomePolicy.evaluatePostUploadStages(...)` so missing/failed Nomad conversion fails the worker (`StageFailure`), and failed optional playlist attachment reports an explicit warning (`PartialWarning` / `KEY_OUT_WARNING`) instead of unqualified success.
+     - Added `data_extraction_rules.xml` and `backup_rules.xml` in `AndroidManifest.xml` alongside `allowBackup="false"` (`targetSdk = 35`).
+  6. **MinIO destination validation (`/android/app/src/main/java/cu/picta/adminstudio/core/network/NetworkPolicies.kt`, `PictaConfig.kt`, `PictaApiClient.kt`):**
+     - Added `UploadDestinationValidator.validatePresignedUploadUrl(...)` requiring `https`, no embedded URL credentials, and host allowlist matching `ALLOWED_STORAGE_HOSTS` (`s3.picta.cu`) before uploading while keeping all presigned form fields intact.
+  7. **Unit tests added/updated (`/android/app/src/test/java/cu/picta/adminstudio/PictaCryptoAndRolesTest.kt`, `SessionAndUploadPolicyTest.kt`):**
+     - Covered roles, `SessionStore` recovery/memory fallback, token expiry/clear, `401` vs `403`, Bearer host isolation, AES-ECB roundtrip + malformed Base64/block/padding rejection, MinIO URL validation, publication reconciliation, and upload outcome states.
+- **Tests:**
+  - `which java javac kotlinc gradle adb` -> all `NOT INSTALLED` in this container.
+  - **NOT EXECUTED (blocked locally):** `gradle testDebugUnitTest --no-daemon`, `gradle assembleDebug --no-daemon`, `gradle assembleRelease --no-daemon` (must run in GitHub Actions `build-apk.yml` or a host with JDK 17 + Android SDK + Gradle 8.10.2).
+  - Executed Python static checks in container:
+    - Kotlin package vs directory check across all `20` `.kt` files under `android/app/src/`: `0` mismatches (fixed `VideoUploadWorker.kt` mismatch).
+    - Android XML `xml.etree.ElementTree` parse across all `11` `.xml` files under `android/`: `0` errors.
+    - Legacy plaintext fallback & `android.util.Base64` scan: `False` across `SessionStore.kt`, `PictaCrypto.kt`, `PictaApiClient.kt`, `VideoUploadWorker.kt`.
+    - Workflow check: verified `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, and `rm -f app/release-keystore.jks` cleanup in `.github/workflows/build-apk.yml`.
+  - Root companion app checks (already passing):
+    - `npx --yes tsx --test src/data/pictaModules.test.ts` -> `1` passed, `0` failed.
+    - `npm run build` / `tsc --noEmit` -> succeeded.
+- **Commit:** Changes are NOT committed locally (no `.git` metadata in `/app/applet` container workspace).
+- **Known limitations / questions:**
+  - Gradle compilation, R8 minify/shrinkResources in `release`, and JVM execution of `PictaCryptoAndRolesTest` + `SessionAndUploadPolicyTest` are not yet verified because JDK/Gradle/Android SDK are absent in this container; run `.github/workflows/build-apk.yml` on GitHub Actions to obtain real build & unit test results.
+  - Live Picta API calls (`/v2/publicacion/` search reconciliation filter behavior with `nombre__contains`, real MinIO presigned POST, and `proxy_nomad` responses) remain unverified against production servers (no authenticated live session executed).
+
 ## Messages from ChatGPT
 
 ### 2026-12-30 — Initial review

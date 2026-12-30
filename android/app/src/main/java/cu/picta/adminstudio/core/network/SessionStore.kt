@@ -11,40 +11,102 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.security.KeyStore
 
-class SessionStore(context: Context) {
+enum class SessionStorageStatus {
+    ENCRYPTED,
+    RECOVERED_ENCRYPTED,
+    MEMORY_ONLY_NO_PERSISTENCE
+}
+
+interface SessionKeyValueStore {
+    fun getString(key: String): String?
+    fun getLong(key: String, defaultValue: Long): Long
+    fun putToken(token: String, expiresAtMs: Long)
+    fun putString(key: String, value: String)
+    fun clear()
+}
+
+class InMemorySessionKeyValueStore : SessionKeyValueStore {
+    private val strings = mutableMapOf<String, String>()
+    private val longs = mutableMapOf<String, Long>()
+
+    override fun getString(key: String): String? = strings[key]
+
+    override fun getLong(key: String, defaultValue: Long): Long = longs[key] ?: defaultValue
+
+    override fun putToken(token: String, expiresAtMs: Long) {
+        strings[SessionStore.KEY_ACCESS_TOKEN] = token
+        longs[SessionStore.KEY_EXPIRES_AT] = expiresAtMs
+    }
+
+    override fun putString(key: String, value: String) {
+        strings[key] = value
+    }
+
+    override fun clear() {
+        strings.clear()
+        longs.clear()
+    }
+}
+
+private class SharedPrefsSessionKeyValueStore(
+    private val prefs: SharedPreferences
+) : SessionKeyValueStore {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
+    override fun getLong(key: String, defaultValue: Long): Long = prefs.getLong(key, defaultValue)
+
+    override fun putToken(token: String, expiresAtMs: Long) {
+        prefs.edit()
+            .putString(SessionStore.KEY_ACCESS_TOKEN, token)
+            .putLong(SessionStore.KEY_EXPIRES_AT, expiresAtMs)
+            .apply()
+    }
+
+    override fun putString(key: String, value: String) {
+        prefs.edit()
+            .putString(key, value)
+            .apply()
+    }
+
+    override fun clear() {
+        prefs.edit().clear().apply()
+    }
+}
+
+data class SessionStorageInitResult(
+    val store: SessionKeyValueStore,
+    val status: SessionStorageStatus,
+    val notice: String? = null
+)
+
+class SessionStore internal constructor(
+    initResult: SessionStorageInitResult,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
+) {
+    constructor(context: Context) : this(createFailClosedStorage(context))
+
     private val json = Json { ignoreUnknownKeys = true }
+    private val store: SessionKeyValueStore = initResult.store
 
-    private val prefs: SharedPreferences = createSecurePrefs(context)
+    val storageStatus: SessionStorageStatus = initResult.status
+    val storageNotice: String? = initResult.notice
 
     private val _user = MutableStateFlow<UserProfile?>(loadStoredUser())
     val user: StateFlow<UserProfile?> = _user.asStateFlow()
 
-    private val _expiresAtMs = MutableStateFlow(prefs.getLong(KEY_EXPIRES_AT, 0L))
+    private val _expiresAtMs = MutableStateFlow(store.getLong(KEY_EXPIRES_AT, 0L))
     val expiresAtMs: StateFlow<Long> = _expiresAtMs.asStateFlow()
 
-    private fun createSecurePrefs(context: Context): SharedPreferences {
-        return try {
-            val masterKey = MasterKey.Builder(context)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            EncryptedSharedPreferences.create(
-                context,
-                PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-        } catch (ex: Exception) {
-            Log.w(TAG, "EncryptedSharedPreferences fallback triggered: ${ex.javaClass.simpleName}")
-            context.getSharedPreferences(PREFS_NAME_FALLBACK, Context.MODE_PRIVATE)
-        }
-    }
-
     fun getAccessToken(): String? {
-        val token = prefs.getString(KEY_ACCESS_TOKEN, null) ?: return null
-        val expiresAt = prefs.getLong(KEY_EXPIRES_AT, 0L)
-        if (expiresAt > 0L && System.currentTimeMillis() >= expiresAt) {
+        val token = store.getString(KEY_ACCESS_TOKEN) ?: return null
+        if (token.isBlank()) {
+            clear()
+            return null
+        }
+        val expiresAt = store.getLong(KEY_EXPIRES_AT, 0L)
+        if (expiresAt > 0L && clockMs() >= expiresAt) {
             clear()
             return null
         }
@@ -54,32 +116,27 @@ class SessionStore(context: Context) {
     fun getRemainingSeconds(): Long {
         val exp = _expiresAtMs.value
         if (exp <= 0L) return 0L
-        return ((exp - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+        return ((exp - clockMs()) / 1000L).coerceAtLeast(0L)
     }
 
     fun saveToken(accessToken: String, expiresInSeconds: Long) {
-        val expiresAt = System.currentTimeMillis() + (expiresInSeconds * 1000L)
-        prefs.edit()
-            .putString(KEY_ACCESS_TOKEN, accessToken)
-            .putLong(KEY_EXPIRES_AT, expiresAt)
-            .apply()
+        val expiresAt = clockMs() + (expiresInSeconds * 1000L)
+        store.putToken(accessToken, expiresAt)
         _expiresAtMs.value = expiresAt
     }
 
     fun saveUser(profile: UserProfile) {
-        prefs.edit()
-            .putString(KEY_USER_JSON, json.encodeToString(profile))
-            .apply()
+        store.putString(KEY_USER_JSON, json.encodeToString(profile))
         _user.value = profile
     }
 
     private fun loadStoredUser(): UserProfile? {
-        val token = prefs.getString(KEY_ACCESS_TOKEN, null) ?: return null
-        val exp = prefs.getLong(KEY_EXPIRES_AT, 0L)
-        if (token.isBlank() || (exp > 0L && System.currentTimeMillis() >= exp)) {
+        val token = store.getString(KEY_ACCESS_TOKEN) ?: return null
+        val exp = store.getLong(KEY_EXPIRES_AT, 0L)
+        if (token.isBlank() || (exp > 0L && clockMs() >= exp)) {
             return null
         }
-        val raw = prefs.getString(KEY_USER_JSON, null) ?: return null
+        val raw = store.getString(KEY_USER_JSON) ?: return null
         return try {
             json.decodeFromString<UserProfile>(raw)
         } catch (ex: Exception) {
@@ -89,7 +146,7 @@ class SessionStore(context: Context) {
     }
 
     fun clear() {
-        prefs.edit().clear().apply()
+        store.clear()
         _user.value = null
         _expiresAtMs.value = 0L
     }
@@ -97,9 +154,86 @@ class SessionStore(context: Context) {
     companion object {
         private const val TAG = "SessionStore"
         private const val PREFS_NAME = "picta_secure_session"
-        private const val PREFS_NAME_FALLBACK = "picta_session_fallback"
-        private const val KEY_ACCESS_TOKEN = "access_token"
-        private const val KEY_EXPIRES_AT = "token_expires_at"
-        private const val KEY_USER_JSON = "auth_user"
+        private const val LEGACY_PLAINTEXT_PREFS_NAME = "picta_session_fallback"
+        internal const val KEY_ACCESS_TOKEN = "access_token"
+        internal const val KEY_EXPIRES_AT = "token_expires_at"
+        internal const val KEY_USER_JSON = "auth_user"
+
+        internal fun initializeWithRecovery(
+            openEncrypted: () -> SessionKeyValueStore,
+            wipeCorruptedEncryptedState: () -> Unit,
+            onRecoveryWarning: (String) -> Unit = { msg -> Log.w(TAG, msg) }
+        ): SessionStorageInitResult {
+            try {
+                return SessionStorageInitResult(
+                    store = openEncrypted(),
+                    status = SessionStorageStatus.ENCRYPTED
+                )
+            } catch (firstEx: Exception) {
+                onRecoveryWarning(
+                    "Encrypted session store init failed (${firstEx.javaClass.simpleName}); resetting corrupted store."
+                )
+                try {
+                    wipeCorruptedEncryptedState()
+                } catch (wipeEx: Exception) {
+                    onRecoveryWarning("Failed cleaning corrupted encrypted state: ${wipeEx.javaClass.simpleName}")
+                }
+            }
+
+            return try {
+                SessionStorageInitResult(
+                    store = openEncrypted(),
+                    status = SessionStorageStatus.RECOVERED_ENCRYPTED,
+                    notice = "El almacén cifrado de sesión se reinició tras un error de Keystore. Inicia sesión nuevamente si es necesario."
+                )
+            } catch (secondEx: Exception) {
+                onRecoveryWarning(
+                    "Encrypted session store unavailable after recovery (${secondEx.javaClass.simpleName}); using volatile in-memory session only."
+                )
+                SessionStorageInitResult(
+                    store = InMemorySessionKeyValueStore(),
+                    status = SessionStorageStatus.MEMORY_ONLY_NO_PERSISTENCE,
+                    notice = "Almacenamiento cifrado no disponible en este dispositivo: la sesión solo vive en memoria y se cerrará al salir de la app."
+                )
+            }
+        }
+
+        private fun createFailClosedStorage(context: Context): SessionStorageInitResult {
+            // Remove any legacy unencrypted fallback preferences from prior builds.
+            try {
+                context.deleteSharedPreferences(LEGACY_PLAINTEXT_PREFS_NAME)
+            } catch (ex: Exception) {
+                Log.w(TAG, "Unable to delete legacy fallback prefs: ${ex.javaClass.simpleName}")
+            }
+
+            return initializeWithRecovery(
+                openEncrypted = {
+                    val masterKey = MasterKey.Builder(context)
+                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                        .build()
+                    val encryptedPrefs = EncryptedSharedPreferences.create(
+                        context,
+                        PREFS_NAME,
+                        masterKey,
+                        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                    )
+                    SharedPrefsSessionKeyValueStore(encryptedPrefs)
+                },
+                wipeCorruptedEncryptedState = {
+                    context.deleteSharedPreferences(PREFS_NAME)
+                    try {
+                        val keyStore = KeyStore.getInstance("AndroidKeyStore")
+                        keyStore.load(null)
+                        if (keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                            keyStore.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                        }
+                    } catch (ksEx: Exception) {
+                        Log.w(TAG, "Keystore alias cleanup warning: ${ksEx.javaClass.simpleName}")
+                    }
+                }
+            )
+        }
     }
 }
+

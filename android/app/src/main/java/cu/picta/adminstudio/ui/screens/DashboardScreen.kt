@@ -150,6 +150,14 @@ fun DashboardScreen(
                             )
                         }
                     }
+
+                    sessionStore.storageNotice?.let { notice ->
+                        Text(
+                            text = notice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PictaAmber
+                        )
+                    }
                 }
             }
         }

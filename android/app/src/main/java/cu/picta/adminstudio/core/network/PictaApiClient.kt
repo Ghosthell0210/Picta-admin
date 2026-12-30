@@ -19,6 +19,7 @@ import cu.picta.adminstudio.core.model.TipologiaRef
 import cu.picta.adminstudio.core.model.UserProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -26,6 +27,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -33,10 +36,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.BufferedSink
 import okio.source
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class PictaApiException(
     val statusCode: Int,
@@ -60,19 +66,17 @@ class PictaApiClient(
         .retryOnConnectionFailure(true)
         .addInterceptor { chain ->
             val original = chain.request()
-            val urlStr = original.url.toString()
-            val skipAuth = PictaConfig.SKIP_AUTH_PREFIXES.any { urlStr.startsWith(it) } ||
-                urlStr == PictaConfig.OAUTH_TOKEN_URL
+            val attachAuth = RequestAuthPolicy.shouldAttachBearerToken(original.url)
             val builder = original.newBuilder()
                 .header("Accept", "application/json")
-            if (!skipAuth) {
+            if (attachAuth) {
                 val token = sessionStore.getAccessToken()
                 if (!token.isNullOrBlank()) {
                     builder.header("Authorization", "Bearer $token")
                 }
             }
             val response = chain.proceed(builder.build())
-            if (!skipAuth && (response.code == 401 || response.code == 403)) {
+            if (AuthFailurePolicy.shouldClearSession(response.code, attachAuth)) {
                 sessionStore.clear()
             }
             response
@@ -262,7 +266,8 @@ class PictaApiClient(
         if (presigned.urlMinio.size < 2) {
             throw PictaApiException(500, "Respuesta inválida de MinIO al solicitar URL de subida.")
         }
-        val uploadUrl = presigned.urlMinio[0].jsonPrimitive.content
+        val rawUploadUrl = presigned.urlMinio[0].jsonPrimitive.content
+        val validatedUploadUrl = UploadDestinationValidator.validatePresignedUploadUrl(rawUploadUrl)
         val fields = presigned.urlMinio[1].jsonObject
         val key = fields["key"]?.jsonPrimitive?.content
             ?: throw PictaApiException(500, "MinIO no devolvió la clave de destino.")
@@ -295,7 +300,7 @@ class PictaApiClient(
         formBuilder.addFormDataPart("file", fileName, streamingBody)
 
         val request = Request.Builder()
-            .url(uploadUrl)
+            .url(validatedUploadUrl)
             .post(formBuilder.build())
             .build()
 
@@ -331,6 +336,12 @@ class PictaApiClient(
         var lastError: Exception? = null
         for (attempt in 0..4) {
             if (attempt > 0) {
+                // Before retrying POST after an ambiguous 500 or IO timeout, verify whether
+                // the server already committed the publication with this manifest key.
+                val existing = findExistingPublicationForManifest(req.canalId, req.nombre, manifestKey)
+                if (existing != null) {
+                    return@withContext existing
+                }
                 onRetry(attempt)
                 delay(500L * attempt)
             }
@@ -350,6 +361,24 @@ class PictaApiClient(
             }
         }
         throw lastError ?: PictaApiException(500, "No se pudo crear la publicación tras 4 reintentos.")
+    }
+
+    private suspend fun findExistingPublicationForManifest(
+        canalId: Int,
+        nombre: String,
+        manifestKey: String
+    ): PublicacionDto? {
+        return try {
+            val resp = getPublications(page = 1, pageSize = 10, filterTab = "all", searchQuery = nombre)
+            PublicationReconciler.findMatchingPublication(
+                candidates = resp.results,
+                expectedManifestKey = manifestKey,
+                canalId = canalId
+            )
+        } catch (ex: Exception) {
+            Log.w(TAG, "Publication reconciliation lookup failed: ${ex.javaClass.simpleName}")
+            null
+        }
     }
 
     suspend fun attachPublicationToPlaylist(publicationId: Int, playlistId: Int) =
@@ -595,23 +624,49 @@ class PictaApiClient(
         throw lastEx ?: PictaApiException(500, "Error de comunicación con Picta.")
     }
 
-    private fun executeText(request: Request): String {
-        client.newCall(request).execute().use { response ->
-            val bodyStr = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                val (msg, fields) = parseErrorBody(response.code, bodyStr)
-                Log.w(TAG, "HTTP ${response.code} on ${request.url.encodedPath}: $msg")
-                throw PictaApiException(response.code, msg, fields)
+    private suspend fun executeText(request: Request): String =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation {
+                call.cancel()
             }
-            return bodyStr
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val bodyStr = try {
+                            resp.body?.string().orEmpty()
+                        } catch (ex: IOException) {
+                            if (continuation.isActive) continuation.resumeWithException(ex)
+                            return
+                        }
+                        if (!resp.isSuccessful) {
+                            val (msg, fields) = parseErrorBody(resp.code, bodyStr)
+                            Log.w(TAG, "HTTP ${resp.code} on ${request.url.encodedPath}: $msg")
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(PictaApiException(resp.code, msg, fields))
+                            }
+                            return
+                        }
+                        if (continuation.isActive) {
+                            continuation.resume(bodyStr)
+                        }
+                    }
+                }
+            })
         }
-    }
 
     private fun parseErrorBody(code: Int, raw: String): Pair<String, Map<String, String>> {
         if (raw.isBlank()) {
             val fallback = when (code) {
                 400 -> "Datos inválidos o credenciales incorrectas."
-                401, 403 -> "Sesión expirada o sin permisos suficientes."
+                401 -> "Sesión expirada o token inválido. Inicia sesión nuevamente."
+                403 -> "No tienes permisos suficientes para esta acción (HTTP 403)."
                 413 -> "Archivo demasiado grande para el servidor."
                 502, 503, 504 -> "Servidor de Picta temporalmente saturado ($code)."
                 else -> "Error HTTP $code al comunicarse con la API."
@@ -639,8 +694,9 @@ class PictaApiClient(
             } else {
                 "Error HTTP $code" to emptyMap()
             }
-        } catch (_: Exception) {
-            "Error HTTP $code: ${raw.take(160)}" to emptyMap()
+        } catch (ex: Exception) {
+            Log.w(TAG, "Failed parsing JSON error body (${ex.javaClass.simpleName})")
+            "Error HTTP $code" to emptyMap()
         }
     }
 
@@ -655,7 +711,8 @@ class PictaApiClient(
         override fun contentLength(): Long {
             return try {
                 contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-            } catch (_: Exception) {
+            } catch (ex: Exception) {
+                Log.w(TAG, "Could not resolve content length: ${ex.javaClass.simpleName}")
                 -1L
             }
         }

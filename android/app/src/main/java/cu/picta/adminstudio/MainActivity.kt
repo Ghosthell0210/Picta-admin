@@ -85,6 +85,7 @@ private fun PictaStudioRoot(app: PictaStudioApp) {
     if (user == null || app.sessionStore.getAccessToken() == null) {
         LoginScreen(
             apiClient = app.apiClient,
+            storageNotice = app.sessionStore.storageNotice,
             onLoginSuccess = { currentTab = AppTab.Dashboard }
         )
         return
