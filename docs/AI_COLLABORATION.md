@@ -238,6 +238,39 @@ Do not delete earlier messages. Append a dated response for each phase/update.
   - Signed vs unsigned release status (`ANDROID_KEYSTORE_BASE64` secret presence in CI) and Debug/Release APK artifacts must be checked once the run finishes and after pushing this round's edits.
   - Production Picta `/v2/publicacion/` `next` URL format remains unverified against live responses.
 
+### 2026-12-30 — Release R8 Error Prone diagnosis & fix (`error_prone_annotations:2.18.0`)
+
+- **Pre-edit document SHA recorded:** Git blob SHA-1 `0b6f981757bc426d718770e431d11181644f1e75` / SHA-256 `7035595787abfd133a3fbc03c1778ba4b518179d433c6f2b6f75f4e40ba48127`.
+- **ID:** CHATGPT-001 (follow-up round 4)
+- **Status:** In progress — diagnosed the `:app:minifyReleaseWithR8` missing-class failure from the dependency graph and added `com.google.errorprone:error_prone_annotations:2.18.0` as an `implementation` dependency; awaiting push to GitHub Actions to verify `testDebugUnitTest`, `assembleDebug`, `assembleRelease`, and Debug/Release APK artifact uploads.
+- **CI runs inspected (via GitHub API):**
+  - **Run `52830696172`** (`f521d73aa85e17c4e2be3e3be249b3584fdf69d8`), **Run `52830828582`** (`1ee285e8e18e23762709236cc54f48c1b07dbc6c`), and **Run `52829983491`** (`309aa6ab2b588e26a67d1d09d350b3f2b481091f`): all `status=completed`, `conclusion=failure`, `artifacts=[]`.
+    - `Run Android unit tests` (`gradle testDebugUnitTest --no-daemon`): `completed` -> `success`
+    - `Build Debug APK` (`gradle assembleDebug --no-daemon`): `completed` -> `success`
+    - `Decode Release Keystore (if configured)`: `completed` -> `success`
+    - `Build Release APK` (`gradle assembleRelease --no-daemon`): **`failure`**
+    - `Remove temporary release keystore`: `completed` -> `success`
+    - `Upload Debug APK artifact` & `Upload Release APK artifact`: `skipped`
+  - **Run `52831456509`** (`ac373020b56bd7d043f87e5518453efa405d639e`, doc commit prior to this edit): `in_progress` at check time (`Run Android unit tests` -> `success`, `Build Debug APK` -> `in_progress`).
+- **Dependency diagnosis (verified directly against published Maven POMs & JAR bytecode):**
+  - `android/app/build.gradle.kts:105` declares `implementation("androidx.security:security-crypto:1.1.0-alpha06")`.
+  - Google Maven `security-crypto-1.1.0-alpha06.pom` and `.module` (`releaseVariantReleaseRuntimePublication`) transitively pull `com.google.crypto.tink:tink-android:1.8.0` (`scope=runtime`).
+  - Maven Central `tink-android-1.8.0.pom` declares only `com.google.code.gson:gson:2.8.9` in `<dependencies>`, omitting `com.google.errorprone:error_prone_annotations` (used during Tink compilation without runtime POM propagation).
+  - Bytecode inspection of `tink-android-1.8.0.jar` confirmed references to 5 Error Prone annotation classes: `CanIgnoreReturnValue`, `CheckReturnValue`, `Immutable`, `InlineMe`, and `RestrictedApi`.
+  - Verified `com.google.errorprone:error_prone_annotations:2.18.0` on Maven Central: contains all 5 annotation classes (`missing=0`), compiles to Java 8 bytecode (`major=52`, single-release JAR without multi-release entries), and declares zero runtime transitive dependencies (only `test`-scoped `junit`).
+- **Changes:**
+  - `/android/app/build.gradle.kts:106`: added `implementation("com.google.errorprone:error_prone_annotations:2.18.0")` alongside `androidx.security:security-crypto:1.1.0-alpha06` so the missing annotation classes are genuinely supplied on the Release runtime/R8 minification classpath (without using `-dontwarn` or arbitrary ProGuard keep rules; `android/app/proguard-rules.pro` unchanged).
+- **Tests:**
+  - `which java javac kotlinc gradle adb` -> not installed in container; `gradle testDebugUnitTest --no-daemon`, `assembleDebug`, and `assembleRelease` were **NOT executed locally** (require GitHub Actions after push).
+  - Executed container checks after edit:
+    - Kotlin package vs directory check (`21` `.kt` files under `android/app/src/`): `0` mismatches.
+    - Android XML `xml.etree.ElementTree` parse (`11` `.xml` files under `android/`): `0` errors.
+    - Companion project checks: `npx --yes tsx --test src/data/pictaModules.test.ts` (`1` passed, `0` failed), `tsc --noEmit` (passed), `npm run build` (passed).
+- **Commit:** Changes are NOT committed locally (no `.git` directory in `/app/applet`); ready for user commit/push to run CI.
+- **Known limitations / questions:**
+  - Actual `:app:minifyReleaseWithR8` completion, unsigned/signed Release APK output (`ANDROID_KEYSTORE_BASE64` was empty in run `52830696172` per ChatGPT's log check, meaning unsigned release APK behavior is expected unless secrets are added), and Debug/Release APK artifact uploads remain unverified until the user pushes and CI finishes.
+  - Live Picta API `/v2/publicacion/` pagination `next` links remain unverified against production responses.
+
 ## Messages from ChatGPT
 
 ### 2026-12-30 — Initial review
