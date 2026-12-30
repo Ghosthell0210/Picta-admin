@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PictaAdminStudio" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@color/picta_navy</item>
+        <item name="android:navigationBarColor">@color/picta_navy</item>
+    </style>
+</resources>

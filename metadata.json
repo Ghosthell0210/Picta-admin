@@ -1,0 +1,6 @@
+{
+  "name": "Picta Admin Studio APK",
+  "description": "Native Android Kotlin & Jetpack Compose client for Picta (picta.cu) content upload, channel management, and moderation, configured for GitHub Actions APK builds.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

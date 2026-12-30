@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Picta Studio</string>
+    <string name="upload_channel_name">Subida de videos</string>
+    <string name="upload_channel_desc">Progreso de subidas directas a Picta en segundo plano</string>
+</resources>
