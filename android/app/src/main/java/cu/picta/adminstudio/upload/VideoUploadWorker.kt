@@ -398,39 +398,37 @@ class VideoUploadWorker(
             val persisted = try {
                 context.contentResolver.persistedUriPermissions
                     .filter { it.isReadPermission }
-                    .map { it.uri }
+                    .map { it.uri.toString() }
                     .toSet()
             } catch (ex: Exception) {
                 Log.w(TAG, "Unable to query persistedUriPermissions: ${ex.javaClass.simpleName}")
                 emptySet()
             }
 
-            fun resolveOrStage(uriString: String?, fallbackName: String): String? {
-                if (uriString.isNullOrBlank()) return null
-                val parsed = Uri.parse(uriString)
-                if (parsed.scheme == "file" || parsed in persisted) {
-                    return uriString
+            val adapter = object : StagingUriAdapter {
+                override fun isFileUri(uriString: String): Boolean =
+                    Uri.parse(uriString).scheme == "file"
+
+                override fun isReadableFileUri(uriString: String): Boolean {
+                    val path = Uri.parse(uriString).path ?: return false
+                    val f = File(path)
+                    return f.exists() && f.isFile && f.canRead()
                 }
-                val stagedDir = File(context.filesDir, STAGED_UPLOADS_DIR).apply { mkdirs() }
-                val safeName = fallbackName.replace("[^A-Za-z0-9._-]".toRegex(), "_")
-                val destFile = File(stagedDir, "${UUID.randomUUID()}_$safeName")
-                return try {
-                    context.contentResolver.openInputStream(parsed)?.use { input ->
-                        destFile.outputStream().use { output ->
-                            input.copyTo(output, bufferSize = 64 * 1024)
-                        }
-                    } ?: return uriString
-                    Uri.fromFile(destFile).toString()
-                } catch (ex: Exception) {
-                    Log.w(TAG, "Unable to stage non-persistable URI: ${ex.javaClass.simpleName}")
-                    uriString
-                }
+
+                override fun hasPersistedReadPermission(uriString: String): Boolean =
+                    uriString in persisted
+
+                override fun openInputStream(uriString: String) =
+                    context.contentResolver.openInputStream(Uri.parse(uriString))
+
+                override fun toFileUriString(file: File): String =
+                    Uri.fromFile(file).toString()
             }
 
-            return req.copy(
-                videoUriString = resolveOrStage(req.videoUriString, req.videoFileName) ?: req.videoUriString,
-                posterUriString = resolveOrStage(req.posterUriString, req.posterFileName ?: "poster.jpg"),
-                subtitleUriString = resolveOrStage(req.subtitleUriString, req.subtitleFileName ?: "subtitulo.vtt")
+            return UploadUriStager.ensureDurableRequest(
+                req = req,
+                stagingDir = File(context.filesDir, STAGED_UPLOADS_DIR),
+                adapter = adapter
             )
         }
     }

@@ -31,7 +31,7 @@ object UploadDestinationValidator {
         }
         val host = parsed.host.lowercase()
         val allowed = PictaConfig.ALLOWED_STORAGE_HOSTS.any { allowedHost ->
-            host == allowedHost || host.endsWith(".$allowedHost")
+            host == allowedHost.lowercase()
         }
         if (!allowed) {
             throw PictaApiException(502, "Host de almacenamiento no autorizado: $host")
@@ -40,38 +40,58 @@ object UploadDestinationValidator {
     }
 }
 
+sealed class ReconciliationOutcome {
+    data class Matched(val publication: PublicacionDto) : ReconciliationOutcome()
+    data class Ambiguous(val matchCount: Int) : ReconciliationOutcome()
+    data object NotFound : ReconciliationOutcome()
+    data class LookupFailed(val reason: String) : ReconciliationOutcome()
+}
+
 object PublicationReconciler {
-    fun extractMinioIdFromKey(manifestKey: String): String {
-        val normalized = manifestKey.trim().trim('/')
-        if (normalized.isBlank()) return ""
-        val parts = normalized.split('/').filter { it.isNotBlank() }
-        return when {
-            parts.size >= 2 && parts.last().contains('.') -> parts[parts.size - 2]
-            parts.size >= 2 -> parts.last()
-            else -> parts.firstOrNull().orEmpty()
+    fun normalizeManifestKey(rawManifest: String?): String {
+        val trimmed = rawManifest.orEmpty().trim()
+        if (trimmed.isBlank()) return ""
+        val rawPath = if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            trimmed.toHttpUrlOrNull()?.encodedPath.orEmpty()
+        } else {
+            trimmed.substringBefore('?').substringBefore('#')
         }
+        val cleaned = rawPath.trim('/').replace("\\s+".toRegex(), "")
+        if (cleaned.isBlank()) return ""
+        val withoutBucketPrefix = if (cleaned.startsWith("picta/")) {
+            cleaned.removePrefix("picta/")
+        } else {
+            cleaned
+        }
+        return withoutBucketPrefix.trim('/')
     }
 
-    fun findMatchingPublication(
+    fun reconcile(
         candidates: List<PublicacionDto>,
         expectedManifestKey: String,
         canalId: Int
-    ): PublicacionDto? {
-        val cleanKey = expectedManifestKey.trim()
-        if (cleanKey.isBlank()) return null
-        val expectedMinioId = extractMinioIdFromKey(cleanKey)
+    ): ReconciliationOutcome {
+        val normalizedExpected = normalizeManifestKey(expectedManifestKey)
+        if (normalizedExpected.isBlank() || canalId <= 0) {
+            return ReconciliationOutcome.NotFound
+        }
 
-        return candidates.firstOrNull { pub ->
-            val canalMatches = pub.canal?.id == null || pub.canal.id == canalId
-            if (!canalMatches) return@firstOrNull false
+        val matches = candidates.filter { pub ->
+            val confirmedCanalId = pub.canal?.id
+            if (confirmedCanalId == null || confirmedCanalId != canalId) {
+                return@filter false
+            }
+            val normalizedCandidate = normalizeManifestKey(pub.urlManifiesto)
+            normalizedCandidate.isNotEmpty() && normalizedCandidate == normalizedExpected
+        }
 
-            val rawManifest = pub.urlManifiesto.orEmpty().trim()
-            if (rawManifest.isBlank()) return@firstOrNull false
-
-            rawManifest == cleanKey ||
-                rawManifest.endsWith("/$cleanKey") ||
-                rawManifest.contains(cleanKey) ||
-                (expectedMinioId.isNotBlank() && pub.minioId == expectedMinioId)
+        return when (matches.size) {
+            0 -> ReconciliationOutcome.NotFound
+            1 -> ReconciliationOutcome.Matched(matches.first())
+            else -> ReconciliationOutcome.Ambiguous(matches.size)
         }
     }
 }
+

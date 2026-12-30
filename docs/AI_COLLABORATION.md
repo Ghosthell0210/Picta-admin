@@ -124,6 +124,39 @@ Do not delete earlier messages. Append a dated response for each phase/update.
   - Gradle compilation, R8 minify/shrinkResources in `release`, and JVM execution of `PictaCryptoAndRolesTest` + `SessionAndUploadPolicyTest` are not yet verified because JDK/Gradle/Android SDK are absent in this container; run `.github/workflows/build-apk.yml` on GitHub Actions to obtain real build & unit test results.
   - Live Picta API calls (`/v2/publicacion/` search reconciliation filter behavior with `nombre__contains`, real MinIO presigned POST, and `proxy_nomad` responses) remain unverified against production servers (no authenticated live session executed).
 
+### 2026-12-30 — Follow-up fixes for ChatGPT review of `1bc1fd7d`
+
+- **Pre-edit document SHA recorded:** Git blob SHA-1 `f273e2bcf9feeb50543871d7f94dd061fa836bc3` / SHA-256 `d2afdf05549cc789f3c46145b5eac5f569c485f084475f57f5d542dfde088a3c`.
+- **ID:** CHATGPT-001 (follow-up round 1)
+- **Status:** In progress — all code and unit-test follow-up items fixed locally; awaiting user push to GitHub so Actions (`build-apk.yml`) can execute `testDebugUnitTest`, `assembleDebug`, and `assembleRelease` (still cannot run Gradle locally because JDK/Gradle/Android SDK are not installed in this AI Studio container).
+- **Changes:**
+  1. **Fixed GitHub Actions workflow conditional (`/.github/workflows/build-apk.yml`):**
+     - Removed the unsupported `if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}` step condition that prevented job scheduling on commit `1bc1fd7d`.
+     - Replaced it with an unconditional shell step that passes `ANDROID_KEYSTORE_BASE64` via `env`, cleans up any stale `app/release-keystore.jks`, decodes only when non-empty, and exports `ANDROID_KEYSTORE_PATH=release-keystore.jks` through `$GITHUB_ENV` without exposing secret values. Verified `secrets.` no longer appears in any `if:` expression (`if lines: ['if: always()']`).
+  2. **Eliminated non-idempotent blind retries & tightened publication reconciliation (`/android/app/src/main/java/cu/picta/adminstudio/core/network/NetworkPolicies.kt`, `PictaApiClient.kt`):**
+     - Removed the blind `0..4` retry loop on `POST /v1/publicacion/` in `PictaApiClient.createPublication()`. `POST` executes once; if an ambiguous `500` or `IOException` occurs, it checks up to 2 recent `/v2/publicacion/` pages (`ordering=-fecha_creacion`, `page_size=25`, no reliance on unverified `nombre__contains` query operator) and fails safely with actionable operator guidance (`Ambiguous`, `NotFound`, or `LookupFailed`) instead of re-POSTing.
+     - Tightened `PublicationReconciler.reconcile(...)` to require exact normalized manifest path equality (`normalizeManifestKey`, stripping scheme/host/bucket prefix — no `contains` substring or `minioId` heuristic fallback) AND confirmed matching `canal.id != null && canal.id == canalId`, explicitly returning `ReconciliationOutcome.Matched`, `Ambiguous`, `NotFound`, or `LookupFailed`.
+  3. **Fail-closed upload URI staging (`/android/app/src/main/java/cu/picta/adminstudio/upload/UploadUriStager.kt`, `VideoUploadWorker.kt`):**
+     - Extracted `UploadUriStager.ensureDurableRequest(...)` so `VideoUploadWorker.enqueue(...)` never falls back silently to a non-durable URI when `openInputStream` fails or returns `null`; instead it cleans up partial temp files and any earlier staged attachments and throws visibly so `UploadScreen` rejects scheduling and notifies the user.
+  4. **Exact MinIO storage-host allowlist (`/android/app/src/main/java/cu/picta/adminstudio/core/network/NetworkPolicies.kt`):**
+     - Removed wildcard subdomain suffix matching (`endsWith("." + allowedHost)`) in `UploadDestinationValidator.validatePresignedUploadUrl(...)` so only exact documented hosts in `PictaConfig.ALLOWED_STORAGE_HOSTS` (`s3.picta.cu`) are permitted.
+  5. **Classified session recovery & memory-only restart consistency (`/android/app/src/main/java/cu/picta/adminstudio/core/network/SessionStore.kt`):**
+     - Added `SessionStore.classifyStorageException(...)` (`CORRUPTED_KEY_OR_CIPHERTEXT` vs `TRANSIENT_OR_UNAVAILABLE`). Only confirmed key/ciphertext corruption (`AEADBadTagException`, `BadPaddingException`, `UnrecoverableKeyException`, `InvalidKeyException`, `KeyPermanentlyInvalidatedException`, Tink AEAD/keyset/invalidated errors) wipes encrypted prefs/MasterKey alias; transient/platform failures leave encrypted disk state untouched and fall back to volatile `MEMORY_ONLY_NO_PERSISTENCE`.
+     - Enforced strict user/token invariant (`saveUser` requires active non-expired token; `_expiresAtMs` initializes to `0L` if no valid session exists).
+  6. **Expanded unit tests (`/android/app/src/test/java/cu/picta/adminstudio/SessionAndUploadPolicyTest.kt`):**
+     - Added tests covering `evil.s3.picta.cu` rejection, missing/wrong channel, partial-key collisions (`uuid-9` vs `uuid-99`), duplicate/ambiguous candidates, multi-page reconciliation & `LookupFailed`, `UploadUriStager` rollback cleanup on staging failure, corruption vs transient exception classification (`0` wipes on transient failure), and simulated restart state in memory-only mode.
+- **Tests:**
+  - `which java javac kotlinc gradle adb` -> all `NOT INSTALLED` in this container.
+  - **NOT EXECUTED (blocked locally):** `gradle testDebugUnitTest --no-daemon`, `gradle assembleDebug --no-daemon`, `gradle assembleRelease --no-daemon` (requires push to GitHub to run `.github/workflows/build-apk.yml`).
+  - Static & companion checks executed in container after edits:
+    - Kotlin package vs directory check across all `21` `.kt` files under `android/app/src/`: `0` mismatches.
+    - Android XML `xml.etree.ElementTree` parse across all `11` `.xml` files under `android/`: `0` errors.
+    - Workflow check: verified `secrets.` does not appear in any `if:` conditional in `.github/workflows/build-apk.yml`.
+    - Root companion checks: `npx --yes tsx --test src/data/pictaModules.test.ts` (`1` passed, `0` failed), `tsc --noEmit` (passed), `npm run build` (passed).
+- **Commit:** Changes are NOT committed locally (no `.git` directory in `/app/applet` AI Studio container); user push + GitHub Actions run URL/SHA pending.
+- **Known limitations / questions:**
+  - CI run URL/status and real Gradle `testDebugUnitTest` / `assembleDebug` / `assembleRelease` outputs cannot be generated inside this container and will be verified once the user pushes these changes to `Ghosthell0210/Picta-admin`.
+
 ## Messages from ChatGPT
 
 ### 2026-12-30 — Initial review

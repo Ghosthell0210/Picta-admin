@@ -19,6 +19,11 @@ enum class SessionStorageStatus {
     MEMORY_ONLY_NO_PERSISTENCE
 }
 
+enum class StorageFailureKind {
+    CORRUPTED_KEY_OR_CIPHERTEXT,
+    TRANSIENT_OR_UNAVAILABLE
+}
+
 interface SessionKeyValueStore {
     fun getString(key: String): String?
     fun getLong(key: String, defaultValue: Long): Long
@@ -96,11 +101,25 @@ class SessionStore internal constructor(
     private val _user = MutableStateFlow<UserProfile?>(loadStoredUser())
     val user: StateFlow<UserProfile?> = _user.asStateFlow()
 
-    private val _expiresAtMs = MutableStateFlow(store.getLong(KEY_EXPIRES_AT, 0L))
+    private val _expiresAtMs = MutableStateFlow(
+        if (_user.value != null || store.getString(KEY_ACCESS_TOKEN)?.isNotBlank() == true) {
+            loadValidExpiresAt()
+        } else {
+            0L
+        }
+    )
     val expiresAtMs: StateFlow<Long> = _expiresAtMs.asStateFlow()
 
+    private fun loadValidExpiresAt(): Long {
+        val exp = store.getLong(KEY_EXPIRES_AT, 0L)
+        return if (exp > 0L && clockMs() >= exp) 0L else exp
+    }
+
     fun getAccessToken(): String? {
-        val token = store.getString(KEY_ACCESS_TOKEN) ?: return null
+        val token = store.getString(KEY_ACCESS_TOKEN) ?: run {
+            if (_user.value != null || _expiresAtMs.value != 0L) clear()
+            return null
+        }
         if (token.isBlank()) {
             clear()
             return null
@@ -126,6 +145,10 @@ class SessionStore internal constructor(
     }
 
     fun saveUser(profile: UserProfile) {
+        if (getAccessToken() == null) {
+            clear()
+            return
+        }
         store.putString(KEY_USER_JSON, json.encodeToString(profile))
         _user.value = profile
     }
@@ -159,32 +182,70 @@ class SessionStore internal constructor(
         internal const val KEY_EXPIRES_AT = "token_expires_at"
         internal const val KEY_USER_JSON = "auth_user"
 
+        internal fun classifyStorageException(ex: Throwable): StorageFailureKind {
+            val causes = generateSequence(ex) { it.cause }.take(8)
+            for (cause in causes) {
+                val fqcn = cause.javaClass.name
+                val simple = cause.javaClass.simpleName
+                val msg = cause.message.orEmpty().lowercase()
+
+                if (fqcn == "javax.crypto.AEADBadTagException" ||
+                    fqcn == "javax.crypto.BadPaddingException" ||
+                    fqcn == "java.security.UnrecoverableKeyException" ||
+                    fqcn == "java.security.InvalidKeyException" ||
+                    fqcn == "android.security.keystore.KeyPermanentlyInvalidatedException" ||
+                    simple == "InvalidProtocolBufferException"
+                ) {
+                    return StorageFailureKind.CORRUPTED_KEY_OR_CIPHERTEXT
+                }
+                if (cause is java.security.GeneralSecurityException &&
+                    (msg.contains("decryption failed") || msg.contains("aead") || msg.contains("keyset") || msg.contains("invalidated"))
+                ) {
+                    return StorageFailureKind.CORRUPTED_KEY_OR_CIPHERTEXT
+                }
+            }
+            return StorageFailureKind.TRANSIENT_OR_UNAVAILABLE
+        }
+
         internal fun initializeWithRecovery(
             openEncrypted: () -> SessionKeyValueStore,
             wipeCorruptedEncryptedState: () -> Unit,
             onRecoveryWarning: (String) -> Unit = { msg -> Log.w(TAG, msg) }
         ): SessionStorageInitResult {
-            try {
+            val firstFailure = try {
                 return SessionStorageInitResult(
                     store = openEncrypted(),
                     status = SessionStorageStatus.ENCRYPTED
                 )
-            } catch (firstEx: Exception) {
+            } catch (ex: Exception) {
+                ex
+            }
+
+            if (classifyStorageException(firstFailure) == StorageFailureKind.TRANSIENT_OR_UNAVAILABLE) {
                 onRecoveryWarning(
-                    "Encrypted session store init failed (${firstEx.javaClass.simpleName}); resetting corrupted store."
+                    "Encrypted session store temporarily unavailable (${firstFailure.javaClass.simpleName}); preserving disk state and using volatile in-memory session only."
                 )
-                try {
-                    wipeCorruptedEncryptedState()
-                } catch (wipeEx: Exception) {
-                    onRecoveryWarning("Failed cleaning corrupted encrypted state: ${wipeEx.javaClass.simpleName}")
-                }
+                return SessionStorageInitResult(
+                    store = InMemorySessionKeyValueStore(),
+                    status = SessionStorageStatus.MEMORY_ONLY_NO_PERSISTENCE,
+                    notice = "Almacenamiento cifrado temporalmente no disponible: la sesión actual solo vive en memoria."
+                )
+            }
+
+            onRecoveryWarning(
+                "Corrupted encrypted session detected (${firstFailure.javaClass.simpleName}); resetting encrypted store."
+            )
+            try {
+                wipeCorruptedEncryptedState()
+            } catch (wipeEx: Exception) {
+                onRecoveryWarning("Failed cleaning corrupted encrypted state: ${wipeEx.javaClass.simpleName}")
             }
 
             return try {
                 SessionStorageInitResult(
                     store = openEncrypted(),
                     status = SessionStorageStatus.RECOVERED_ENCRYPTED,
-                    notice = "El almacén cifrado de sesión se reinició tras un error de Keystore. Inicia sesión nuevamente si es necesario."
+                    notice = "El almacén cifrado de sesión se reinició tras corrupción de clave. Inicia sesión nuevamente."
                 )
             } catch (secondEx: Exception) {
                 onRecoveryWarning(

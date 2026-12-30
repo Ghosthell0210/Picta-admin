@@ -333,51 +333,64 @@ class PictaApiClient(
         contentResolver: ContentResolver,
         onRetry: (Int) -> Unit = {}
     ): PublicacionDto = withContext(Dispatchers.IO) {
-        var lastError: Exception? = null
-        for (attempt in 0..4) {
-            if (attempt > 0) {
-                // Before retrying POST after an ambiguous 500 or IO timeout, verify whether
-                // the server already committed the publication with this manifest key.
-                val existing = findExistingPublicationForManifest(req.canalId, req.nombre, manifestKey)
-                if (existing != null) {
-                    return@withContext existing
-                }
-                onRetry(attempt)
-                delay(500L * attempt)
-            }
-            val body = buildPublicationMultipart(req, manifestKey, subtitleKey, contentResolver)
-            val request = Request.Builder()
-                .url("${PictaConfig.BASE_V1}/publicacion/")
-                .post(body)
-                .build()
-            try {
-                val raw = executeText(request)
-                return@withContext json.decodeFromString<PublicacionDto>(raw)
-            } catch (ex: PictaApiException) {
-                lastError = ex
-                if (ex.statusCode != 500) throw ex
-            } catch (ex: IOException) {
-                lastError = ex
-            }
+        val body = buildPublicationMultipart(req, manifestKey, subtitleKey, contentResolver)
+        val request = Request.Builder()
+            .url("${PictaConfig.BASE_V1}/publicacion/")
+            .post(body)
+            .build()
+        try {
+            val raw = executeText(request)
+            return@withContext json.decodeFromString<PublicacionDto>(raw)
+        } catch (ex: PictaApiException) {
+            if (ex.statusCode != 500) throw ex
+        } catch (_: IOException) {
+            // Ambiguous network/timeout outcome: fall through to reconciliation without re-POSTing.
         }
-        throw lastError ?: PictaApiException(500, "No se pudo crear la publicación tras 4 reintentos.")
+
+        onRetry(1)
+        when (val outcome = reconcileExistingPublication(req.canalId, manifestKey)) {
+            is ReconciliationOutcome.Matched -> return@withContext outcome.publication
+            is ReconciliationOutcome.Ambiguous -> throw PictaApiException(
+                statusCode = 409,
+                message = "Se detectaron ${outcome.matchCount} publicaciones con el mismo archivo ($manifestKey). Verifica 'Mis videos' antes de reintentar para evitar duplicados."
+            )
+            ReconciliationOutcome.NotFound -> throw PictaApiException(
+                statusCode = 500,
+                message = "El video ya fue subido a MinIO ($manifestKey), pero el registro devolvió error/timeout y no pudo confirmarse en el servidor. Revisa 'Mis videos' antes de reintentar para evitar duplicados."
+            )
+            is ReconciliationOutcome.LookupFailed -> throw PictaApiException(
+                statusCode = 502,
+                message = "El video ya fue subido a MinIO ($manifestKey), pero no pudo verificarse su estado en el catálogo (${outcome.reason}). Revisa 'Mis videos' antes de reintentar."
+            )
+        }
     }
 
-    private suspend fun findExistingPublicationForManifest(
+    internal suspend fun reconcileExistingPublication(
         canalId: Int,
-        nombre: String,
-        manifestKey: String
-    ): PublicacionDto? {
+        manifestKey: String,
+        fetchPage: suspend (Int) -> PaginatedResponse<PublicacionDto> = { page ->
+            getPublications(page = page, pageSize = 25, filterTab = "all", searchQuery = "")
+        }
+    ): ReconciliationOutcome {
         return try {
-            val resp = getPublications(page = 1, pageSize = 10, filterTab = "all", searchQuery = nombre)
-            PublicationReconciler.findMatchingPublication(
-                candidates = resp.results,
-                expectedManifestKey = manifestKey,
-                canalId = canalId
-            )
+            val collected = mutableListOf<PublicacionDto>()
+            for (page in 1..2) {
+                val resp = fetchPage(page)
+                collected += resp.results
+                val outcome = PublicationReconciler.reconcile(
+                    candidates = collected,
+                    expectedManifestKey = manifestKey,
+                    canalId = canalId
+                )
+                if (outcome !is ReconciliationOutcome.NotFound) {
+                    return outcome
+                }
+                if (resp.next.isNullOrBlank()) break
+            }
+            ReconciliationOutcome.NotFound
         } catch (ex: Exception) {
             Log.w(TAG, "Publication reconciliation lookup failed: ${ex.javaClass.simpleName}")
-            null
+            ReconciliationOutcome.LookupFailed(ex.javaClass.simpleName)
         }
     }
 
