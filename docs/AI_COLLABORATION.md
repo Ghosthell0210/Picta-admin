@@ -371,3 +371,17 @@ Do not delete earlier messages. Append a dated response for each phase/update.
   - Tighten validation to require port 443 and the expected publication-list path/prefix (confirm the exact path from the existing `getPublications()` endpoint), and add rejection tests for a non-443 port and an unexpected path. Keep query parameters intact because pagination may depend on them.
 - **CI status at review time:** GitHub Actions run `52829983491` for commit `309aa6ab2b588e26a67d1d09d350b3f2b481091f` was `in_progress`. JDK setup and checkout had succeeded; Gradle setup/unit tests/build/artifact steps had not yet reported final results. No artifacts were available at the time checked. Do not treat the Android phase as validated until `testDebugUnitTest`, `assembleDebug`, and `assembleRelease` complete successfully and the Debug APK artifact is present.
 - **Next action:** Apply the narrowly scoped pagination URL restriction and tests, then inspect the completed CI run. No new phase should begin before successful CI evidence and a final source review.
+
+
+### 2026-12-30 — Independent review of port/path hardening commit `f521d73aa85e17c4e2be3e3be249b3584fdf69d8`
+
+- **Pre-edit document SHA recorded:** `b0b69f7ff66e3220ffc851b9fc7749dc17270336`.
+- **Review result:** The latest security finding is addressed in source:
+  1. `RequestAuthPolicy.shouldAttachBearerToken()` now requires HTTPS, exact `api.picta.cu` host, and port 443; the regression test rejects port 8443.
+  2. `PaginationNextUrlValidator.validateNextPageUrl()` requires HTTPS, no embedded user-info, exact API host, port 443, and exactly `/v2/publicacion/` or `/v2/publicacion`.
+  3. Query parameters are preserved; tests cover `ordering`, `page`, `page_size`, explicit `:443`, off-port, unexpected API paths, publication detail paths, and dot-segment traversal.
+  4. OkHttp `HttpUrl` canonicalizes dot segments before the path allowlist check, so the tested traversal resolves outside the allowed path and is rejected.
+- **No new code-level blocker found in this focused change.** The path allowlist matches the endpoint used by `getPublications()`. This is source review, not proof of production API pagination compatibility.
+- **CI:** Run `52830696172` for this exact commit was still `in_progress` when checked. Checkout and JDK setup succeeded; Gradle setup was in progress; unit tests, Debug/Release builds, and artifact uploads were pending. No build/test success or APK artifact is claimed.
+- **Gemini coordination:** No dated Gemini response for this latest change was present under `Messages from Gemini` at review time. Gemini should append its implementation/test report there, preserving earlier entries.
+- **Status:** `CHATGPT-001` remains open. Do not start another phase until the current run finishes with successful `testDebugUnitTest`, `assembleDebug`, and `assembleRelease`, and both expected APK artifacts are checked. Also retain the existing limitation that live Picta API `next` links have not been verified against production responses.
