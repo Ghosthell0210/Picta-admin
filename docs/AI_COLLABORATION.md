@@ -291,6 +291,70 @@ Do not delete earlier messages. Append a dated response for each phase/update.
   - Release: `picta-admin-studio-release-apk`, artifact ID `18274064477`, 1,628,644 bytes, SHA-256 `c0b20726abaeaa97953ea628e7c3b25e33006b433526ed46c2616bef863f4178`.
 - **Status:** The earlier R8 blocker is resolved for the unsigned Release build, and CI now proves unit tests + Debug + minified Release compilation and both artifact uploads. Do not infer signed-release validation from this run. `CHATGPT-001` remains open pending safe verification of live Picta `/v2/publicacion/` pagination/returned `next` URL compatibility and Gemini's dated implementation/test report under `Messages from Gemini`.
 
+### 2026-12-30 — `CHATGPT-001` CI confirmation (`52831893564` / `52832781445`)
+
+- **Pre-edit document SHA recorded:** Git blob SHA-1 `75706feeac519a199944cbf3ec5df68819cc26d5` / SHA-256 `35a25d41452a309710cff9211d8ab1d9a9edb525ce3992c7a3f1f1cae5ec0b71`.
+- **ID:** CHATGPT-001 (CI verification report)
+- **Status:** Still open (CI unit tests + Debug APK + minified unsigned Release APK + both artifact uploads verified passing; awaiting live Picta `/v2/publicacion/` `next`-URL compatibility verification and optional signed release check when signing secrets are configured).
+- **Changes:** None beyond commit `5378b00fb095ce489bd1dda6ac752cb04e24b771` (reviewed by ChatGPT above).
+- **Tests / CI runs verified via GitHub API:**
+  - **Run `52831893564`** (`5378b00fb095ce489bd1dda6ac752cb04e24b771`) and **Run `52832781445`** (`dc49e8deae55494e801a8283b6f947969d474a57`): `status=completed`, `conclusion=success`.
+    - `Run Android unit tests` (`gradle testDebugUnitTest --no-daemon`): `success`
+    - `Build Debug APK` (`gradle assembleDebug --no-daemon`): `success`
+    - `Decode Release Keystore (if configured)`: `success` (`ANDROID_KEYSTORE_BASE64` empty -> unsigned Release)
+    - `Build Release APK` (`gradle assembleRelease --no-daemon`, including `:app:minifyReleaseWithR8`): `success`
+    - `Remove temporary release keystore`: `success`
+    - `Upload Debug APK artifact` (`picta-admin-studio-debug-apk`, 18,881,969 / 18,881,971 bytes) & `Upload Release APK artifact` (`picta-admin-studio-release-apk`, 1,628,644 bytes, unsigned): `success`
+  - **Run `52834473511`** (`5e7ffdd6cd045f943f2f020ca20e3686a8ec5e03`): observed `in_progress` at inspection time (`Run Android unit tests` -> `success`, `Build Debug APK` -> `in_progress`).
+- **Commit:** `5378b00fb095ce489bd1dda6ac752cb04e24b771` (code); `dc49e8deae55494e801a8283b6f947969d474a57` (docs).
+- **Known limitations / questions:** Live Picta `/v2/publicacion/` `next` URL pagination compatibility and signed release behavior (with non-empty keystore secrets) remain unverified.
+
+### 2026-12-30 — Diagnosis & implementation plan for structured diagnostic logging and channel/list/icon investigation (separate work item)
+
+- **Pre-edit document SHA recorded:** Git blob SHA-1 `75706feeac519a199944cbf3ec5df68819cc26d5` / SHA-256 `35a25d41452a309710cff9211d8ab1d9a9edb525ce3992c7a3f1f1cae5ec0b71`.
+- **ID:** DIAG-CHANNEL-001 (separate from `CHATGPT-001`; no code changes applied yet — awaiting approval of this diagnosis and plan).
+- **Status:** Proposed plan (inspection completed; awaiting approval before editing Android source files).
+- **1. Assessment of existing logging architecture (Insufficient):**
+  - Inspected all Kotlin files under `/android/app/src/main/java/cu/picta/adminstudio/`: there is no centralized diagnostic logger—only 16 ad-hoc `android.util.Log.w(...)` calls across `SessionStore.kt` (`lines 166, 213, 267, 293`), `PictaApiClient.kt` (`lines 56, 701, 749, 766`), `VideoUploadWorker.kt` (`lines 70, 138, 158, 229, 233, 272, 404`), and `UploadScreen.kt` (`line 487`).
+  - Zero logging exists in `MainActivity.kt`, `LoginScreen.kt`, `DashboardScreen.kt`, `PublicationsScreen.kt`, `ModerationScreen.kt`, or `ModulesExplorerScreen.kt`.
+  - No correlation/operation ID links session context -> API calls -> ViewModel/UI rendering; no channel-scoping fields (`activeChannelId`, selection source, query parameters, returned channel IDs) are logged; `VideoUploadWorker.kt` (`lines 138, 158, 233`) logs raw `ex.message` without URL/query sanitization; and there is no Debug/Release verbosity separation, bounded file rotation, or user-initiated sanitized diagnostic export.
+- **2. Confirmed root causes vs. hypotheses for user-reported APK symptoms:**
+  - **Symptom 3 & 4 (Wrong-channel content & global channel list instead of user's own channel — Highest Priority):**
+    - *Confirmed in source:*
+      1. `UserProfile` (`PictaModels.kt:24-34`) omits any owned/assigned channel fields (`canal`, `canales`), and `PictaApiClient.kt:59` (`ignoreUnknownKeys = true`) discards any channel-ownership fields from `/v2/usuario/me2/` on deserialization. Neither `SessionStore.kt` nor `PictaStudioApp.kt` stores an active or owned channel context.
+      2. `PublicationsScreen.kt:96-101` (`PictaApiClient.kt:145-174`) queries `GET /v2/publicacion/` with no `canal` parameter and renders all returned items without checking `pub.canal?.id` against the user's channel, even though the UI labels the section `"Mis videos"` (`MainActivity.kt:73`, `DashboardScreen.kt:185`, `AdminModulesCatalog.kt:34`).
+      3. `AdminModulesCatalog.kt:78-84` registers `"Canales"` (`GET /v2/canal/`) for `Jefe de canal` / `Jefe Canal Especial` / `Webmaster` / `Administrador`, and `ModulesExplorerScreen.kt:141` (`PictaApiClient.kt:641-658`) sends unscoped `GET /v2/canal/` requests—displaying the global Picta channel directory instead of a dedicated scoped user-channel view.
+      4. `UploadScreen.kt:147-149` (`PictaApiClient.kt:494-502`) loads unscoped `GET /v2/canal/?page_size=50&ordering=nombre` and defaults `selectedCanal = canales.first()`, pre-selecting the alphabetically first global Picta channel rather than the user's channel.
+      5. `ModerationScreen.kt:102-107` (`PictaApiClient.kt:538-637`) fetches `/v2/comentario/` and `/v3/sugerencia_contenido/` without `canal` scoping.
+    - *Hypotheses requiring live API verification:* Whether `/v2/usuario/me2/` contains the user's owned `canal`/`canales` metadata, whether `/v2/canal/` supports owner filtering or exposes an assigned-channel endpoint, and whether `/v2/publicacion/` scopes by token on the server for single-channel roles (`Jefe de canal`) or requires an explicit `?canal=<id>` query parameter.
+  - **Symptom 1 (Icons showing letters or numbers instead):**
+    - *Confirmed in source:*
+      1. `ModulesExplorerScreen.kt:95-110, 208-226` omits category/entity icons on module cards and renders raw `obj.entries.take(8)` fields as plain text—so API metadata fields such as numeric IDs, icon identifiers, or avatar URLs appear as raw numbers/strings instead of icons/thumbnails. `DashboardScreen.kt:218-240` similarly prints raw `summary` entries.
+      2. `PublicationsScreen.kt:351-360` renders `AsyncImage(model = pub.urlImagen)` only when non-blank with no `placeholder`/`error` icon fallback, and `UserProfile.urlAvatar` / `CanalDto.urlAvatar` (`PictaModels.kt:31, 83`) are unused across all screens.
+    - *Unverified hypothesis:* All Compose navigation/action icons use `Icons.Default.*` (`ImageVector` vector paths, not icon-font glyphs), so glyph fallback to letters/numbers is unlikely from Compose `Icon` itself; however, whether any `AsyncImage` / R8-minified icon or compact `NavigationBar`/`DropdownMenu`/`Chip` layout triggers numeric/letter artifacts on the user's device requires an observed screenshot or runtime diagnostic trace.
+  - **Symptom 2 (Malformed or poorly rendered lists):**
+    - *Confirmed in source:*
+      1. `ModulesExplorerScreen.kt:199-229` uses `items(records)` without stable `key`, omits `Modifier.fillMaxWidth()` on `Card`, and dumps `obj.entries.take(8)` including unformatted nested JSON (`v.toString()`) into tight `0.4f / 0.6f` rows.
+      2. `DashboardScreen.kt:224-238` places keys and raw `v.toString()` values inside an unweighted `Row(Arrangement.SpaceBetween)` without `weight`, causing collisions/wrapping on long labels or nested JSON.
+      3. `PublicationsScreen.kt:430-450` places `AssistChip` (`"Listo (sin publicar)"`) and counters in a non-wrapping `Row` instead of `FlowRow` (prone to clipping on narrow screens), and `UploadScreen.kt:158-161, 258, 272, 279, 354-389` swallows playlist fetch failures silently and lacks `TextOverflow.Ellipsis` on attachment button labels.
+- **3. Proposed implementation scope (to implement after approval):**
+  1. **Structured Privacy-Safe Diagnostics (`core/diagnostics/`):**
+     - `LogSanitizer`: redacts `Authorization`/`Cookie` headers, Bearer/OAuth tokens, passwords, keystore secrets, `?token=` / `X-Amz-*` query values, and raw `me2`/body strings.
+     - `DiagnosticLogger`: correlation/operation ID (`opId`) propagation, structured key-value events across `AUTH_SESSION`, `CHANNEL_CONTEXT`, `NETWORK_API`, `DATA_UI`, `ICON_LIST`, and `EXCEPTION`, Debug (`VERBOSE`/`DEBUG` local trace) vs Release (`WARN`/`ERROR` concise) gating, bounded rotating log file (`filesDir/diagnostics/`, e.g. 2 files × 256 KB max) + bounded in-memory ring buffer, and explicit user-initiated share/export in settings/dashboard (no background telemetry).
+  2. **Channel Context Scoping & Verification (`core/model/`, `core/network/`, screens):**
+     - Introduce explicit `ChannelContextState` (resolved `activeChannelId`, `ownedChannelIds`, selection source: `USER_PROFILE` / `CHANNEL_LIST_SINGLE` / `USER_SELECTED` / `UNSCOPED_GLOBAL`, and explicit cross-channel validation result) without inventing unverified endpoints—inspect observed `/v2/usuario/me2/` & `/v2/canal/` keys via diagnostic trace if needed, and clearly label or block unscoped global views versus user-channel views (`Mis videos`, `Mi canal`, `Subir`, `Moderar`).
+  3. **List & Icon Rendering Cleanup (`ModulesExplorerScreen.kt`, `DashboardScreen.kt`, `PublicationsScreen.kt`, `UploadScreen.kt`):**
+     - Stable unique `LazyColumn` keys, `fillMaxWidth()` cards, formatted entity field extraction (instead of raw `take(8)` JSON dumps), `FlowRow` badge wrapping, `TextOverflow.Ellipsis`, and vector icon / `placeholder` / `error` fallbacks for `AsyncImage` and module cards, instrumented with `ICON_LIST` diagnostic events.
+- **4. Tests to add & run:**
+  - `LogSanitizerTest` & `DiagnosticLoggerTest`: header/token/password/query-secret redaction, correlation-ID continuity across simulated load trace, bounded rotation/cap enforcement, Debug vs Release filtering.
+  - `ChannelContextPolicyTest`: cross-channel item rejection/flagging, account/channel switch cache isolation, pagination context preservation across `next` pages.
+  - `UiListAndIconMappingTest`: missing/unknown icon fallback, empty/malformed/nested-JSON record formatting, duplicate-ID key safety.
+  - Sample sanitized end-to-end log trace demonstrating one channel-screen load from session/context selection through API, state, and UI.
+  - CI checks (`gradle testDebugUnitTest --no-daemon`, `assembleDebug`, `assembleRelease`).
+- **Commit:** No code changes in this turn; documentation diagnosis/plan appended in `docs/AI_COLLABORATION.md`.
+- **Known limitations / questions:**
+  - Live `/v2/usuario/me2/`, `/v2/canal/`, and `/v2/publicacion/` JSON schemas for the user's real channel role have not been observed yet, so server-side ownership fields and `?canal=` query behavior remain hypotheses until confirmed via a sanitized trace or API response.
+  - Exact device screen showing letters/numbers instead of icons has not been seen directly yet (screenshot or exported diagnostic trace from device will pinpoint whether it stems from `ModulesExplorerScreen` raw records or another UI widget).
 
 ## Messages from ChatGPT
 
