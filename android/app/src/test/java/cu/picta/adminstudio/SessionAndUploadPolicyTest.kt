@@ -228,48 +228,131 @@ class SessionAndUploadPolicyTest {
     }
 
     @Test
-    fun reconcileExistingPublication_handlesMultiPageMatchAndLookupFailure() = runTest {
-        val api = PictaApiClient(
-            SessionStore(
-                SessionStorageInitResult(InMemorySessionKeyValueStore(), SessionStorageStatus.ENCRYPTED)
+    fun paginationNextUrlValidator_allowsOnlyHttpsPictaApiHost() {
+        val ok = cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
+            "https://api.picta.cu/v2/publicacion/?page=3&page_size=25"
+        )
+        assertEquals("api.picta.cu", ok.host)
+
+        assertThrows(PictaApiException::class.java) {
+            cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
+                "http://api.picta.cu/v2/publicacion/?page=3"
             )
+        }
+        assertThrows(PictaApiException::class.java) {
+            cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
+                "https://evil.example.com/v2/publicacion/?page=3"
+            )
+        }
+        assertThrows(PictaApiException::class.java) {
+            cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
+                "https://user:pass@api.picta.cu/v2/publicacion/?page=3"
+            )
+        }
+        assertThrows(PictaApiException::class.java) {
+            cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl("not-a-url")
+        }
+    }
+
+    @Test
+    fun reconcileExistingPublication_followsNextUrlsReturnsIncompleteAtCapAndPropagatesCancellation() = runTest {
+        val warnings = mutableListOf<String>()
+        val api = PictaApiClient(
+            sessionStore = SessionStore(
+                SessionStorageInitResult(InMemorySessionKeyValueStore(), SessionStorageStatus.ENCRYPTED)
+            ),
+            logWarning = { msg -> warnings += msg }
         )
 
-        val page2Match = api.reconcileExistingPublication(
+        // 1. Follows next links beyond page 2 (finds match on page 3)
+        val visitedNextUrls = mutableListOf<String>()
+        val page3Match = api.reconcileExistingPublication(
             canalId = 4,
-            manifestKey = "uuid-page2/clip.mp4",
-            fetchPage = { page ->
-                if (page == 1) {
+            manifestKey = "uuid-page3/clip.mp4",
+            maxPages = 5,
+            fetchInitialPage = {
+                PaginatedResponse(
+                    count = 3,
+                    next = "https://api.picta.cu/v2/publicacion/?page=2",
+                    results = emptyList()
+                )
+            },
+            fetchNextPage = { nextUrl ->
+                visitedNextUrls += nextUrl
+                if (nextUrl.contains("page=2")) {
                     PaginatedResponse(
-                        count = 2,
-                        next = "https://api.picta.cu/v2/publicacion/?page=2",
+                        count = 3,
+                        next = "https://api.picta.cu/v2/publicacion/?page=3",
                         results = emptyList()
                     )
                 } else {
                     PaginatedResponse(
-                        count = 2,
+                        count = 3,
                         next = null,
                         results = listOf(
                             PublicacionDto(
                                 id = 303,
-                                nombre = "Page 2 Match",
+                                nombre = "Page 3 Match",
                                 canal = CanalDto(id = 4, nombre = "C4"),
-                                urlManifiesto = "uuid-page2/clip.mp4"
+                                urlManifiesto = "uuid-page3/clip.mp4"
                             )
                         )
                     )
                 }
             }
         )
-        assertTrue(page2Match is ReconciliationOutcome.Matched)
-        assertEquals(303, (page2Match as ReconciliationOutcome.Matched).publication.id)
+        assertTrue(page3Match is ReconciliationOutcome.Matched)
+        assertEquals(303, (page3Match as ReconciliationOutcome.Matched).publication.id)
+        assertEquals(2, visitedNextUrls.size)
 
+        // 2. Cap reached with non-empty next -> returns Incomplete (never false NotFound)
+        val incomplete = api.reconcileExistingPublication(
+            canalId = 4,
+            manifestKey = "uuid-missing/clip.mp4",
+            maxPages = 2,
+            fetchInitialPage = {
+                PaginatedResponse(count = 100, next = "https://api.picta.cu/v2/publicacion/?page=2", results = emptyList())
+            },
+            fetchNextPage = {
+                PaginatedResponse(count = 100, next = "https://api.picta.cu/v2/publicacion/?page=3", results = emptyList())
+            }
+        )
+        assertEquals(ReconciliationOutcome.Incomplete(2), incomplete)
+
+        // 3. Exhausted pagination (next == null) -> returns NotFound
+        val exhaustedNotFound = api.reconcileExistingPublication(
+            canalId = 4,
+            manifestKey = "uuid-missing/clip.mp4",
+            maxPages = 5,
+            fetchInitialPage = {
+                PaginatedResponse(count = 0, next = null, results = emptyList())
+            }
+        )
+        assertEquals(ReconciliationOutcome.NotFound, exhaustedNotFound)
+
+        // 4. Non-cancellation IOException -> logs cleanly via injected logger and returns LookupFailed
         val lookupFailed = api.reconcileExistingPublication(
             canalId = 4,
             manifestKey = "uuid-err/clip.mp4",
-            fetchPage = { throw IOException("network timeout") }
+            fetchInitialPage = { throw IOException("network timeout") }
         )
         assertTrue(lookupFailed is ReconciliationOutcome.LookupFailed)
+        assertEquals(1, warnings.size)
+
+        // 5. CancellationException MUST propagate (never swallowed as LookupFailed)
+        var cancellationPropagated = false
+        try {
+            api.reconcileExistingPublication(
+                canalId = 4,
+                manifestKey = "uuid-cancel/clip.mp4",
+                fetchInitialPage = {
+                    throw kotlinx.coroutines.CancellationException("worker cancelled")
+                }
+            )
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            cancellationPropagated = true
+        }
+        assertTrue(cancellationPropagated)
     }
 
     @Test

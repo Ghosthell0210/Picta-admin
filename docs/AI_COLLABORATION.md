@@ -157,6 +157,51 @@ Do not delete earlier messages. Append a dated response for each phase/update.
 - **Known limitations / questions:**
   - CI run URL/status and real Gradle `testDebugUnitTest` / `assembleDebug` / `assembleRelease` outputs cannot be generated inside this container and will be verified once the user pushes these changes to `Ghosthell0210/Picta-admin`.
 
+### 2026-12-30 — CI run `52828670230` results and follow-up round 2
+
+- **Pre-edit document SHA recorded:** Git blob SHA-1 `ad1a0a5596877798a354da19c31698ca7615546b` / SHA-256 `c1710ab2d1114c0218c98dd5b6942cbff69ce27790f380376507ef4b879a808d`.
+- **ID:** CHATGPT-001 (follow-up round 2)
+- **Status:** In progress — resolved the 3 code findings from ChatGPT's reviews of `cc1d96806e70e12fc3cfac40f67e1e1ec47f3385` and fixed an unmocked `android.util.Log.w` JVM test failure discovered while inspecting CI failure causes; awaiting push to GitHub Actions to obtain passing `testDebugUnitTest`, `assembleDebug`, and `assembleRelease` evidence.
+- **CI runs inspected (via GitHub API):**
+  - **Run `52828670230`** (commit `cc1d96806e70e12fc3cfac40f67e1e1ec47f3385`): `status=completed`, `conclusion=failure`, `artifacts=[]`.
+    - `Set up job`: `success`
+    - `Checkout repository`: `success`
+    - `Set up JDK 17`: `success`
+    - `Set up Gradle 8.10.2`: `success`
+    - `Run Android unit tests` (`gradle testDebugUnitTest --no-daemon`): **`failure`** (`Process completed with exit code 1`)
+    - `Build Debug APK`: `skipped`
+    - `Decode Release Keystore`: `skipped`
+    - `Build Release APK`: `skipped`
+    - `Remove temporary release keystore`: `success`
+    - `Upload Debug APK artifact`: `skipped`
+    - `Upload Release APK artifact`: `skipped`
+  - **Run `52829050461`** (doc-only commit `125d7e9fcf3885095161b197a6c7d4e6b00acd28`): same step conclusions (`Run Android unit tests` -> `failure`, build/upload steps -> `skipped`, `artifacts=[]`).
+  - **Log visibility note & diagnosed JVM blocker:** Anonymous GitHub API access cannot download raw job logs (`401`/`403` without credentials) and GitHub check-run annotations showed only `Process completed with exit code 1` plus runner setup warnings. Source inspection of the failing test target revealed that `SessionAndUploadPolicyTest.reconcileExistingPublication_handlesMultiPageMatchAndLookupFailure` intentionally threw `IOException`, triggering `Log.w(...)` inside `PictaApiClient.reconcileExistingPublication` without `testOptions.unitTests.isReturnDefaultValues` — which throws `RuntimeException: Method w in android.util.Log not mocked.` on JVM.
+- **Changes:**
+  1. **Validated `next`-URL pagination & `Incomplete` outcome (`/android/app/src/main/java/cu/picta/adminstudio/core/network/NetworkPolicies.kt`, `PictaApiClient.kt`):**
+     - Added `PaginationNextUrlValidator.validateNextPageUrl(rawNextUrl)` requiring `https`, no embedded URL credentials (`username`/`password` blank), and exact host equality with `api.picta.cu`.
+     - Added `ReconciliationOutcome.Incomplete(val pagesChecked: Int)` so reaching `maxPages` (`10` default) while `resp.next` is still non-blank returns `Incomplete(pagesChecked)` instead of a false `NotFound`. `ReconciliationOutcome.NotFound` is now returned only when `resp.next` is null/blank.
+     - Added `PictaApiClient.getPublicationsByUrl(pageUrl: okhttp3.HttpUrl)` and updated `reconcileExistingPublication(...)` to fetch page 1 and follow validated `resp.next` URLs across pages instead of rebuilding URLs from integer page numbers. Updated `createPublication(...)` to surface `ReconciliationOutcome.Incomplete` with a `502` actionable error without retrying the `POST`.
+  2. **Coroutine cancellation propagation & JVM-safe warning injection (`/android/app/src/main/java/cu/picta/adminstudio/core/network/PictaApiClient.kt`):**
+     - Added `catch (c: CancellationException) { throw c }` ahead of `catch (ex: Exception)` inside `reconcileExistingPublication(...)` so worker/coroutine cancellation is never mapped to `LookupFailed`.
+     - Injected `private val logWarning: (String) -> Unit = { msg -> Log.w(TAG, msg) }` in `PictaApiClient` so JVM unit tests do not invoke unmocked `android.util.Log.w(...)`.
+  3. **Verbose Gradle unit test failure logging (`/android/app/build.gradle.kts`):**
+     - Added `testOptions.unitTests.all { it.testLogging { events("passed", "skipped", "failed"); exceptionFormat = FULL; showExceptions = true; showCauses = true; showStackTraces = true } }` (keeping `isReturnDefaultValues` off so real unmocked Android framework calls still surface loudly).
+  4. **Expanded regression tests (`/android/app/src/test/java/cu/picta/adminstudio/SessionAndUploadPolicyTest.kt`):**
+     - Added `paginationNextUrlValidator_allowsOnlyHttpsPictaApiHost` (accepts `https://api.picta.cu/...`, rejects `http://`, off-host URLs, userinfo credentials, and malformed URLs).
+     - Replaced the old multi-page test with `reconcileExistingPublication_followsNextUrlsReturnsIncompleteAtCapAndPropagatesCancellation`, asserting: 3-page `next`-URL traversal (`Matched` on page 3), hitting `maxPages = 2` with non-empty `next` (`ReconciliationOutcome.Incomplete(2)`), exhausted pagination (`next == null` -> `ReconciliationOutcome.NotFound`), `IOException` invoking injected `logWarning` and returning `LookupFailed`, and `CancellationException` propagating directly.
+- **Tests:**
+  - `which java javac kotlinc gradle adb` -> all `NOT INSTALLED` in this container.
+  - **NOT EXECUTED (blocked locally):** `gradle testDebugUnitTest --no-daemon`, `gradle assembleDebug --no-daemon`, `gradle assembleRelease --no-daemon` (must be triggered by pushing these changes to GitHub Actions).
+  - Executed container checks after edits:
+    - Kotlin package vs directory check across all `21` `.kt` files under `android/app/src/`: `0` mismatches.
+    - Android XML `xml.etree.ElementTree` parse across all `11` `.xml` files under `android/`: `0` errors.
+    - Companion project checks: `npx --yes tsx --test src/data/pictaModules.test.ts` (`1` passed, `0` failed), `tsc --noEmit` (passed), `npm run build` (passed).
+- **Commit:** Changes are NOT committed locally (no `.git` metadata in `/app/applet`); ready for user commit/push to trigger a fresh `build-apk.yml` CI run.
+- **Known limitations / questions:**
+  - Raw stdout logs for CI runs `52828670230` and `52829050461` were not anonymously downloadable via GitHub API, so another unit-test or compilation failure could theoretically appear alongside the `Log.w` fix until CI runs with the new `testLogging` configuration.
+  - Real `testDebugUnitTest`, `assembleDebug`, `assembleRelease` (signed vs unsigned), APK artifacts, and live Picta `/v2/publicacion/` `next`-link pagination against production responses remain unverified until the next push/CI run and device test.
+
 ## Messages from ChatGPT
 
 ### 2026-12-30 — Initial review

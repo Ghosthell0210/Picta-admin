@@ -17,6 +17,7 @@ import cu.picta.adminstudio.core.model.PublicationUploadRequest
 import cu.picta.adminstudio.core.model.SugerenciaDto
 import cu.picta.adminstudio.core.model.TipologiaRef
 import cu.picta.adminstudio.core.model.UserProfile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -51,7 +52,8 @@ class PictaApiException(
 ) : IOException(message)
 
 class PictaApiClient(
-    private val sessionStore: SessionStore
+    private val sessionStore: SessionStore,
+    private val logWarning: (String) -> Unit = { msg -> Log.w(TAG, msg) }
 ) {
     val json = Json {
         ignoreUnknownKeys = true
@@ -170,6 +172,13 @@ class PictaApiClient(
         val raw = executeWithRetry(request)
         json.decodeFromString(raw)
     }
+
+    suspend fun getPublicationsByUrl(pageUrl: okhttp3.HttpUrl): PaginatedResponse<PublicacionDto> =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder().url(pageUrl).get().build()
+            val raw = executeWithRetry(request)
+            json.decodeFromString(raw)
+        }
 
     suspend fun togglePublished(pub: PublicacionDto): PublicacionDto = withContext(Dispatchers.IO) {
         val form = MultipartBody.Builder().setType(MultipartBody.FORM)
@@ -358,6 +367,10 @@ class PictaApiClient(
                 statusCode = 500,
                 message = "El video ya fue subido a MinIO ($manifestKey), pero el registro devolvió error/timeout y no pudo confirmarse en el servidor. Revisa 'Mis videos' antes de reintentar para evitar duplicados."
             )
+            is ReconciliationOutcome.Incomplete -> throw PictaApiException(
+                statusCode = 502,
+                message = "El video ya fue subido a MinIO ($manifestKey), pero se consultaron ${outcome.pagesChecked} páginas sin hallar confirmación y quedan más páginas por revisar. Verifica 'Mis videos' antes de reintentar."
+            )
             is ReconciliationOutcome.LookupFailed -> throw PictaApiException(
                 statusCode = 502,
                 message = "El video ya fue subido a MinIO ($manifestKey), pero no pudo verificarse su estado en el catálogo (${outcome.reason}). Revisa 'Mis videos' antes de reintentar."
@@ -368,14 +381,38 @@ class PictaApiClient(
     internal suspend fun reconcileExistingPublication(
         canalId: Int,
         manifestKey: String,
-        fetchPage: suspend (Int) -> PaginatedResponse<PublicacionDto> = { page ->
-            getPublications(page = page, pageSize = 25, filterTab = "all", searchQuery = "")
+        maxPages: Int = 10,
+        fetchInitialPage: suspend () -> PaginatedResponse<PublicacionDto> = {
+            getPublications(page = 1, pageSize = 25, filterTab = "all", searchQuery = "")
+        },
+        fetchNextPage: suspend (String) -> PaginatedResponse<PublicacionDto> = { nextUrl ->
+            val validated = PaginationNextUrlValidator.validateNextPageUrl(nextUrl)
+            getPublicationsByUrl(validated)
         }
     ): ReconciliationOutcome {
+        require(maxPages >= 1) { "maxPages must be at least 1" }
         return try {
             val collected = mutableListOf<PublicacionDto>()
-            for (page in 1..2) {
-                val resp = fetchPage(page)
+            var resp = fetchInitialPage()
+            var pagesChecked = 1
+            collected += resp.results
+
+            val firstOutcome = PublicationReconciler.reconcile(
+                candidates = collected,
+                expectedManifestKey = manifestKey,
+                canalId = canalId
+            )
+            if (firstOutcome !is ReconciliationOutcome.NotFound) {
+                return firstOutcome
+            }
+
+            while (!resp.next.isNullOrBlank()) {
+                if (pagesChecked >= maxPages) {
+                    return ReconciliationOutcome.Incomplete(pagesChecked)
+                }
+                val nextUrl = resp.next!!
+                resp = fetchNextPage(nextUrl)
+                pagesChecked += 1
                 collected += resp.results
                 val outcome = PublicationReconciler.reconcile(
                     candidates = collected,
@@ -385,11 +422,12 @@ class PictaApiClient(
                 if (outcome !is ReconciliationOutcome.NotFound) {
                     return outcome
                 }
-                if (resp.next.isNullOrBlank()) break
             }
             ReconciliationOutcome.NotFound
+        } catch (c: CancellationException) {
+            throw c
         } catch (ex: Exception) {
-            Log.w(TAG, "Publication reconciliation lookup failed: ${ex.javaClass.simpleName}")
+            logWarning("Publication reconciliation lookup failed: ${ex.javaClass.simpleName}")
             ReconciliationOutcome.LookupFailed(ex.javaClass.simpleName)
         }
     }

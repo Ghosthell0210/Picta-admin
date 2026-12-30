@@ -40,10 +40,29 @@ object UploadDestinationValidator {
     }
 }
 
+object PaginationNextUrlValidator {
+    fun validateNextPageUrl(rawNextUrl: String): HttpUrl {
+        val trimmed = rawNextUrl.trim()
+        val parsed = trimmed.toHttpUrlOrNull()
+            ?: throw PictaApiException(502, "URL de paginación siguiente inválida o malformada.")
+        if (!parsed.scheme.equals("https", ignoreCase = true)) {
+            throw PictaApiException(502, "Paginación rechazada: se requiere HTTPS.")
+        }
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            throw PictaApiException(502, "Paginación rechazada: credenciales embebidas en URL.")
+        }
+        if (!parsed.host.equals(PictaConfig.API_HOST, ignoreCase = true)) {
+            throw PictaApiException(502, "Host de paginación no autorizado: ${parsed.host}")
+        }
+        return parsed
+    }
+}
+
 sealed class ReconciliationOutcome {
     data class Matched(val publication: PublicacionDto) : ReconciliationOutcome()
     data class Ambiguous(val matchCount: Int) : ReconciliationOutcome()
     data object NotFound : ReconciliationOutcome()
+    data class Incomplete(val pagesChecked: Int) : ReconciliationOutcome()
     data class LookupFailed(val reason: String) : ReconciliationOutcome()
 }
 
