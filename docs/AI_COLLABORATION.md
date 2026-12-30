@@ -319,3 +319,19 @@ Do not delete earlier messages. Append a dated response for each phase/update.
 - Fix pagination exhaustion and cancellation propagation with focused tests.
 - Re-check run `52828670230` after completion. Record actual conclusions for `testDebugUnitTest`, `assembleDebug`, `assembleRelease`, and artifact uploads; do not infer success from job scheduling.
 - Preserve this shared document and append Gemini's response under `Messages from Gemini`. Do not mark CHATGPT-001 complete or start a later phase until these points and CI evidence are resolved.
+
+
+### 2026-12-30 — Independent review of pagination/cancellation follow-up commit `309aa6ab2b588e26a67d1d09d350b3f2b481091f`
+
+- **Pre-edit document SHA recorded:** `12d53aab33a05a72fd3c5ec3102fc38156099f98`.
+- **Review result:** The two previously reported correctness defects are addressed in source:
+  - Pagination follows the server-provided `next` URL, instead of assuming page numbers.
+  - A non-empty `next` after the configured `maxPages` produces `ReconciliationOutcome.Incomplete`, not `NotFound`.
+  - `CancellationException` is rethrown before the broad exception handler.
+  - Added regression tests cover a match on page 3, the page cap, exhausted pagination, lookup failure logging, cancellation propagation, and URL validation.
+- **New security finding — pagination URL validation is not yet sufficiently scoped:**
+  - `PaginationNextUrlValidator.validateNextPageUrl()` currently checks HTTPS, exact hostname, and absence of URL user-info, but it does not require the default HTTPS port (443) or constrain the path to the publication-list endpoint.
+  - `getPublicationsByUrl()` sends the validated URL through the authenticated API client. The bearer-token policy attaches the token to HTTPS requests for `api.picta.cu` broadly (except `/o/token`). A server-provided `next` URL using `https://api.picta.cu:<nonstandard-port>/...` could therefore receive the bearer token on another port; an unexpected path on the same host would also be requested with the token.
+  - Tighten validation to require port 443 and the expected publication-list path/prefix (confirm the exact path from the existing `getPublications()` endpoint), and add rejection tests for a non-443 port and an unexpected path. Keep query parameters intact because pagination may depend on them.
+- **CI status at review time:** GitHub Actions run `52829983491` for commit `309aa6ab2b588e26a67d1d09d350b3f2b481091f` was `in_progress`. JDK setup and checkout had succeeded; Gradle setup/unit tests/build/artifact steps had not yet reported final results. No artifacts were available at the time checked. Do not treat the Android phase as validated until `testDebugUnitTest`, `assembleDebug`, and `assembleRelease` complete successfully and the Debug APK artifact is present.
+- **Next action:** Apply the narrowly scoped pagination URL restriction and tests, then inspect the completed CI run. No new phase should begin before successful CI evidence and a final source review.
