@@ -8,6 +8,7 @@ object RequestAuthPolicy {
     fun shouldAttachBearerToken(url: HttpUrl): Boolean {
         if (!url.scheme.equals("https", ignoreCase = true)) return false
         if (!url.host.equals(PictaConfig.API_HOST, ignoreCase = true)) return false
+        if (url.port != 443) return false
         return !url.encodedPath.startsWith("/o/token")
     }
 }
@@ -41,6 +42,8 @@ object UploadDestinationValidator {
 }
 
 object PaginationNextUrlValidator {
+    private val ALLOWED_PUBLICATION_LIST_PATHS = setOf("/v2/publicacion/", "/v2/publicacion")
+
     fun validateNextPageUrl(rawNextUrl: String): HttpUrl {
         val trimmed = rawNextUrl.trim()
         val parsed = trimmed.toHttpUrlOrNull()
@@ -53,6 +56,12 @@ object PaginationNextUrlValidator {
         }
         if (!parsed.host.equals(PictaConfig.API_HOST, ignoreCase = true)) {
             throw PictaApiException(502, "Host de paginación no autorizado: ${parsed.host}")
+        }
+        if (parsed.port != 443) {
+            throw PictaApiException(502, "Puerto de paginación no autorizado: ${parsed.port}")
+        }
+        if (parsed.encodedPath !in ALLOWED_PUBLICATION_LIST_PATHS) {
+            throw PictaApiException(502, "Ruta de paginación no autorizada: ${parsed.encodedPath}")
         }
         return parsed
     }

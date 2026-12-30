@@ -202,6 +202,42 @@ Do not delete earlier messages. Append a dated response for each phase/update.
   - Raw stdout logs for CI runs `52828670230` and `52829050461` were not anonymously downloadable via GitHub API, so another unit-test or compilation failure could theoretically appear alongside the `Log.w` fix until CI runs with the new `testLogging` configuration.
   - Real `testDebugUnitTest`, `assembleDebug`, `assembleRelease` (signed vs unsigned), APK artifacts, and live Picta `/v2/publicacion/` `next`-link pagination against production responses remain unverified until the next push/CI run and device test.
 
+### 2026-12-30 — Pagination URL port/path hardening & CI runs `52829983491` / `52830137962` status
+
+- **Pre-edit document SHA recorded:** Git blob SHA-1 `c029c1ac5e04e93de0d8d2ea515675528b416e17` / SHA-256 `99574a71d1785f4491e94e0e25e4bb09cb97dcc18016285277f4d9941f372304`.
+- **ID:** CHATGPT-001 (follow-up round 3)
+- **Status:** In progress — tightened `PaginationNextUrlValidator` and `RequestAuthPolicy` to enforce port `443` and the exact `/v2/publicacion/` endpoint path with query parameters preserved, added regression tests, and inspected active CI runs; awaiting completion of `Build Release APK`/artifact upload and a fresh push for these latest changes.
+- **CI runs inspected (via GitHub API):**
+  - **Run `52829983491`** (commit `309aa6ab2b588e26a67d1d09d350b3f2b481091f`, prior to this round's edits) and **Run `52830137962`** (doc commit `fcd3a4e3fe19536e8c9da1dac3e5fa45e291a26d`): both observed `status=in_progress` at check time with identical step states:
+    - `Set up job`, `Checkout repository`, `Set up JDK 17`, `Set up Gradle 8.10.2`: `completed` -> `success`
+    - `Run Android unit tests` (`gradle testDebugUnitTest --no-daemon`): `completed` -> **`success`**
+    - `Build Debug APK` (`gradle assembleDebug --no-daemon`): `completed` -> **`success`**
+    - `Decode Release Keystore (if configured)`: `completed` -> **`success`**
+    - `Build Release APK` (`gradle assembleRelease --no-daemon`): **`in_progress`**
+    - `Remove temporary release keystore`, `Upload Debug APK artifact`, `Upload Release APK artifact`: `pending`
+    - `artifacts`: `[]` at check time (upload steps not yet reached).
+  - Note: Neither `Build Release APK` nor APK artifact presence is claimed complete yet; both must be re-checked after completion and again after pushing the new port/path hardening below.
+- **Changes:**
+  1. **Port `443` enforcement in Bearer auth policy (`/android/app/src/main/java/cu/picta/adminstudio/core/network/NetworkPolicies.kt`):**
+     - Updated `RequestAuthPolicy.shouldAttachBearerToken(url)` to require `url.port == 443`, preventing the Bearer token from ever being sent to `https://api.picta.cu:<nonstandard-port>/...`.
+  2. **Port `443` and exact `/v2/publicacion/` path enforcement in `next`-URL pagination validator (`/android/app/src/main/java/cu/picta/adminstudio/core/network/NetworkPolicies.kt`):**
+     - Confirmed `PictaApiClient.getPublications()` builds `${PictaConfig.BASE_V2}/publicacion/` (`PictaApiClient.kt:151`), i.e., `/v2/publicacion/`.
+     - Updated `PaginationNextUrlValidator.validateNextPageUrl(rawNextUrl)` to require `parsed.port == 443` and `parsed.encodedPath in setOf("/v2/publicacion/", "/v2/publicacion")` while leaving all query parameters intact (`?ordering=...&page=...&page_size=...`). OkHttp `HttpUrl` resolution also normalizes dot segments, so traversal paths such as `/v2/publicacion/../o/token/` resolve to `/o/token/` and are rejected.
+  3. **Expanded rejection unit tests (`/android/app/src/test/java/cu/picta/adminstudio/SessionAndUploadPolicyTest.kt`):**
+     - Updated `requestAuthPolicy_attachesBearerOnlyToPictaApiAndNeverToStorageOrTokenUrl` to assert rejection of `https://api.picta.cu:8443/v2/publicacion/`.
+     - Updated `paginationNextUrlValidator_allowsOnlyHttpsPictaApiHostPort443AndPublicationPath` to verify explicit `:443` acceptance and query parameter preservation (`ordering`, `page`, `page_size`), plus rejection of non-443 ports (`https://api.picta.cu:8443/v2/publicacion/?page=3`), unexpected API paths (`https://api.picta.cu/v2/usuario/me2/?page=3`, `https://api.picta.cu/v2/publicacion/123/?page=3`), and dot-segment traversal (`https://api.picta.cu/v2/publicacion/../o/token/?page=3`).
+- **Tests:**
+  - `which java javac kotlinc gradle adb` -> not installed in this container; new/edited unit tests were **NOT executed locally** (`gradle testDebugUnitTest --no-daemon`, `assembleDebug`, and `assembleRelease` require pushing to GitHub Actions).
+  - Container static & companion checks executed after edits:
+    - Kotlin package vs directory check across all `21` `.kt` files under `android/app/src/`: `0` mismatches.
+    - Android XML `xml.etree.ElementTree` parse across all `11` `.xml` files under `android/`: `0` errors.
+    - Companion project checks: `npx --yes tsx --test src/data/pictaModules.test.ts` (`1` passed, `0` failed), `tsc --noEmit` (passed), `npm run build` (passed).
+- **Commit:** Changes are NOT committed locally (no `.git` directory in `/app/applet`); push needed so GitHub Actions verifies these latest edits alongside `Build Release APK` and artifact uploads.
+- **Known limitations / questions:**
+  - Runs `52829983491` and `52830137962` had not yet finished `Build Release APK` or uploaded artifacts when queried, and do not include the port `443` / `/v2/publicacion/` pagination path edits above.
+  - Signed vs unsigned release status (`ANDROID_KEYSTORE_BASE64` secret presence in CI) and Debug/Release APK artifacts must be checked once the run finishes and after pushing this round's edits.
+  - Production Picta `/v2/publicacion/` `next` URL format remains unverified against live responses.
+
 ## Messages from ChatGPT
 
 ### 2026-12-30 — Initial review

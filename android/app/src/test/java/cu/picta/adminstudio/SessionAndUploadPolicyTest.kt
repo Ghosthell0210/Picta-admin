@@ -140,6 +140,7 @@ class SessionAndUploadPolicyTest {
     @Test
     fun requestAuthPolicy_attachesBearerOnlyToPictaApiAndNeverToStorageOrTokenUrl() {
         assertTrue(RequestAuthPolicy.shouldAttachBearerToken("https://api.picta.cu/v2/publicacion/".toHttpUrl()))
+        assertFalse(RequestAuthPolicy.shouldAttachBearerToken("https://api.picta.cu:8443/v2/publicacion/".toHttpUrl()))
         assertFalse(RequestAuthPolicy.shouldAttachBearerToken("https://api.picta.cu/o/token/".toHttpUrl()))
         assertFalse(RequestAuthPolicy.shouldAttachBearerToken("https://s3.picta.cu/picta/".toHttpUrl()))
         assertFalse(RequestAuthPolicy.shouldAttachBearerToken("https://videos.picta.cu/a/manifest.mpd".toHttpUrl()))
@@ -228,15 +229,45 @@ class SessionAndUploadPolicyTest {
     }
 
     @Test
-    fun paginationNextUrlValidator_allowsOnlyHttpsPictaApiHost() {
-        val ok = cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
-            "https://api.picta.cu/v2/publicacion/?page=3&page_size=25"
-        )
+    fun paginationNextUrlValidator_allowsOnlyHttpsPictaApiHostPort443AndPublicationPath() {
+        val rawValid = "https://api.picta.cu/v2/publicacion/?ordering=-fecha_creacion&page=3&page_size=25"
+        val ok = cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(rawValid)
         assertEquals("api.picta.cu", ok.host)
+        assertEquals(443, ok.port)
+        assertEquals("/v2/publicacion/", ok.encodedPath)
+        assertEquals("-fecha_creacion", ok.queryParameter("ordering"))
+        assertEquals("3", ok.queryParameter("page"))
+        assertEquals("25", ok.queryParameter("page_size"))
+
+        val explicit443 = cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
+            "https://api.picta.cu:443/v2/publicacion/?page=2"
+        )
+        assertEquals(443, explicit443.port)
+        assertEquals("2", explicit443.queryParameter("page"))
 
         assertThrows(PictaApiException::class.java) {
             cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
                 "http://api.picta.cu/v2/publicacion/?page=3"
+            )
+        }
+        assertThrows(PictaApiException::class.java) {
+            cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
+                "https://api.picta.cu:8443/v2/publicacion/?page=3"
+            )
+        }
+        assertThrows(PictaApiException::class.java) {
+            cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
+                "https://api.picta.cu/v2/usuario/me2/?page=3"
+            )
+        }
+        assertThrows(PictaApiException::class.java) {
+            cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
+                "https://api.picta.cu/v2/publicacion/123/?page=3"
+            )
+        }
+        assertThrows(PictaApiException::class.java) {
+            cu.picta.adminstudio.core.network.PaginationNextUrlValidator.validateNextPageUrl(
+                "https://api.picta.cu/v2/publicacion/../o/token/?page=3"
             )
         }
         assertThrows(PictaApiException::class.java) {
